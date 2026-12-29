@@ -17,14 +17,20 @@ pub enum Input {
     /// from the application below and sends the same flag with the moves' end.
     ButtonDown { pos: Point, button: u8, mark: bool },
     ButtonUp { pos: Point, button: u8, mark: bool },
+    /// In wheel notches; positive is down and to the right.
     Scroll { pos: Point, dx: f64, dy: f64 },
-    /// A key pressed together with ctrl, alt or meta, such as "ctrl+s".
+    /// A key pressed together with ctrl, alt or meta, such as "ctrl+s", with
+    /// modifiers in the order ctrl, alt, shift, meta. Combinations that type a
+    /// character (AltGr, Option on a Mac) are `Typed`.
     Shortcut { combo: String },
     /// A key without those modifiers. Its content must never be passed on.
     Typed,
     Command(Command),
     /// Finished text from the note box or speech recognition.
     Remark { text: String, source: RemarkSource, started_unix_ms: u64 },
+    /// Something the person should know that happened outside a call, such as
+    /// speech recognition stopping. Shown in the HUD.
+    Notice { text: String },
     /// Sent about every 100 ms.
     Tick,
 }
@@ -41,6 +47,10 @@ pub enum Command {
     ThumbsDown,
     Note,
     Snapshot,
+    /// Turn listening on or off until the app quits.
+    ToggleVoice,
+    /// Hand off the newest finished session.
+    SendLast,
 }
 
 /// What the overlay shows. Coordinates are screen coordinates.
@@ -68,6 +78,17 @@ pub trait Platform {
 
     /// The foreground window, never one of Pointback's own.
     fn active_window(&mut self) -> Option<WindowInfo>;
+
+    /// The window under `p`, which is not always the foreground window.
+    fn window_at(&mut self, _p: Point) -> Option<WindowInfo> {
+        self.active_window()
+    }
+
+    /// Screen units per logical pixel on the display at `p`: the DPI factor on
+    /// Windows, 1 on macOS. Gesture size limits are in logical pixels.
+    fn ui_scale(&mut self, _p: Point) -> f64 {
+        1.0
+    }
 
     /// Capture the display that contains `around`, without Pointback's overlay.
     fn capture(&mut self, around: Point) -> Result<Screenshot, String>;

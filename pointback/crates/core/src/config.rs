@@ -75,12 +75,13 @@ impl Default for Hotkeys {
 pub struct Voice {
     /// Listen while a session runs. See the README for where audio is processed.
     pub enabled: bool,
+    /// Such as "de-CH". Empty means the language of the system.
     pub language: String,
 }
 
 impl Default for Voice {
     fn default() -> Self {
-        Self { enabled: false, language: "en-US".into() }
+        Self { enabled: false, language: String::new() }
     }
 }
 

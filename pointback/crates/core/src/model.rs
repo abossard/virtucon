@@ -234,6 +234,14 @@ pub struct Remark {
     pub linked_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowInfo>,
+    /// Where the pointer was when the remark began, and what was under it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<Point>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pointed: Option<Element>,
+    /// Screenshot that shows the screen at that moment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<u32>,
     #[serde(default)]
     pub sentiment: Sentiment,
     #[serde(default)]
@@ -253,6 +261,9 @@ pub struct ShotRecord {
     /// "start", "click", "window", "scroll", "mark", "manual" or "stop".
     pub reason: String,
     pub window_title: String,
+    /// The window the picture was taken for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowInfo>,
     pub bounds: Rect,
     pub width: u32,
     pub height: u32,

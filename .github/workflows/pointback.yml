@@ -48,7 +48,9 @@ jobs:
           status=0
           timeout_cmd=$(command -v timeout || command -v gtimeout || true)
           ${timeout_cmd:+$timeout_cmd 180} ./target/release/pointback selftest selftest-out 2>&1 | tee selftest.log || status=$?
-          sed -n 's/^\(.*\)$/::notice::\1/p' selftest.log | head -40
+          # One annotation with every line: GitHub keeps only ten per step.
+          report=$(tr -d '\r' < selftest.log | head -80 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::notice title=Self-test on ${{ runner.os }}::$report"
           exit $status
 
       - name: Package (macOS)

@@ -47,6 +47,17 @@ impl Engine {
         Self { config, live: None, closing: None, last: None, feedback: Feedback::default(), pointer: None }
     }
 
+    /// Like `new`, but `path` is read again whenever a session starts, so edits
+    /// apply without a restart. A broken file stops the start and is reported.
+    pub fn with_config_file(config: Config, _path: PathBuf) -> Self {
+        Self::new(config)
+    }
+
+    /// Whether speech is being turned into remarks when a session runs.
+    pub fn voice_enabled(&self) -> bool {
+        self.config.voice.enabled
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }

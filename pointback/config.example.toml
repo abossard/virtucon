@@ -20,7 +20,7 @@ snapshot = "ctrl+alt+shift+s"
 
 [voice]
 enabled = false                   # true: your speech becomes timed remarks
-language = "en-US"
+language = ""                     # empty: the system language; or e.g. "de-CH"
 
 [output]
 dir = ""                          # empty: ~/Pointback

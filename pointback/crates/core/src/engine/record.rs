@@ -202,6 +202,7 @@ impl Recording {
             Input::Tick => self.tick(cx),
             // Handled by the engine, which knows which session the words belong to.
             Input::Remark { .. } => {}
+            Input::Notice { text } => cx.feedback.say(cx.now, text),
         }
     }
 
@@ -219,7 +220,10 @@ impl Recording {
                     self.save(cx);
                 }
             }
-            Command::ToggleSession | Command::StopWithoutSending => {}
+            Command::ToggleSession
+            | Command::StopWithoutSending
+            | Command::ToggleVoice
+            | Command::SendLast => {}
         }
     }
 
@@ -349,6 +353,7 @@ impl Recording {
                     annotated: None,
                     reason: reason.into(),
                     window_title,
+                    window: self.window.clone(),
                     bounds: shot.bounds,
                     width: shot.image.width,
                     height: shot.image.height,
@@ -594,6 +599,9 @@ impl Recording {
             mark: link.map(|l| l.0),
             linked_by: link.map(|l| l.1.into()),
             window: self.window.clone(),
+            pointer: None,
+            pointed: None,
+            screenshot: None,
             sentiment: sentiment::sentiment(text),
             cues: sentiment::cues(text),
         });

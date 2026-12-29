@@ -43,7 +43,9 @@ fn main() -> ExitCode {
 fn run(config_path: &Path, args: &[String]) -> Result<(), String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
-        [] => start(Config::load(config_path)?),
+        // A broken config file must not make a double-clicked app vanish, so
+        // the app starts and reports the error when a session is started.
+        [] => start(Config::load(config_path).unwrap_or_default(), config_path),
         ["init"] => init(config_path),
         ["config"] => {
             println!("{}", config_path.display());
@@ -123,12 +125,12 @@ fn deliver(delivery: &handoff::Delivery) -> Result<(), String> {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn start(config: Config) -> Result<(), String> {
-    platform::run(config)
+fn start(config: Config, path: &Path) -> Result<(), String> {
+    platform::run(config, path.to_path_buf())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn start(_config: Config) -> Result<(), String> {
+fn start(_config: Config, _path: &Path) -> Result<(), String> {
     Err("screen capture and overlay need Windows or macOS; try `pointback demo <dir>`".into())
 }
 
