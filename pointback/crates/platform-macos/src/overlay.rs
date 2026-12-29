@@ -1,7 +1,8 @@
 //! One borderless, click-through window per display, above ordinary windows on
-//! all Spaces. Main thread only.
+//! all Spaces. Main thread only, except `present`.
 
-use crate::screen;
+use crate::helpers::Latest;
+use crate::{screen, ui};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -28,6 +29,9 @@ struct Cover {
     window: Retained<NSWindow>,
     layer: Retained<CALayer>,
 }
+
+/// The newest picture not yet on screen; no frames means hidden.
+static NEXT: Latest<Vec<Frame>> = Latest::new();
 
 thread_local! {
     static COVERS: RefCell<Vec<Cover>> = const { RefCell::new(Vec::new()) };
@@ -100,7 +104,20 @@ fn cg_image(image: &Image) -> Option<CFRetained<CGImage>> {
     }
 }
 
-pub fn show(mtm: MainThreadMarker, frames: &[Frame]) {
+/// Put a picture on screen, from any thread. A busy main thread gets only the
+/// newest one: a queue of full screen pictures would delay the event tap, which
+/// shares that thread.
+pub fn present(frames: Vec<Frame>) {
+    if NEXT.put(frames) {
+        ui::on_main(|mtm| match NEXT.take() {
+            Some(frames) if frames.is_empty() => hide(),
+            Some(frames) => show(mtm, &frames),
+            None => {}
+        });
+    }
+}
+
+fn show(mtm: MainThreadMarker, frames: &[Frame]) {
     COVERS.with_borrow_mut(|covers| {
         // Displays were added, removed or rearranged.
         if covers.len() != frames.len() || covers.iter().zip(frames).any(|(c, f)| c.bounds != f.bounds) {

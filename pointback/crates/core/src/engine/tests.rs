@@ -1,7 +1,7 @@
 //! End-to-end tests against `FakePlatform`.
 
-use super::session_id;
-use crate::config::{Agent, AgentKind, Config};
+use super::{session_id, Engine};
+use crate::config::{Agent, AgentKind, Config, Route};
 use crate::fake::{editor, element, loop_around, path, FakeWindow, Script};
 use crate::geom::{Point, Rect};
 use crate::model::{
@@ -71,6 +71,8 @@ fn start(dir: &Path) -> Script {
 
 fn stop(s: &mut Script) -> Session {
     s.command(Command::StopWithoutSending);
+    // With voice on, the last words are awaited first.
+    s.wait(2000);
     let bundle = s.engine.last_bundle().expect("bundle written").to_path_buf();
     crate::bundle::load(&bundle).unwrap()
 }
@@ -697,4 +699,459 @@ fn the_demo_tells_a_whole_review() {
         session.marks[mark].sources.iter().any(|r| r.path.ends_with(end) && r.line.is_some())
     };
     assert!(line(0, "thesis.md") && line(1, "thesis.md") && line(3, "checkout-flow.drawio"));
+}
+
+// ---- Which window, when, and what was pointed at ----
+
+/// A shop page on its own, with one button, filling `bounds`.
+fn page(id: u64, app: &str, title: &str, bounds: Rect, button: &str) -> FakeWindow {
+    let info = WindowInfo { id, app: app.into(), title: title.into(), bounds, ..WindowInfo::default() };
+    let at = Rect::new(bounds.x + 100.0, bounds.y + 300.0, 160.0, 40.0);
+    FakeWindow { info, elements: vec![element("button", button, at)], ..FakeWindow::default() }
+}
+
+const LEFT: Rect = Rect { x: 0.0, y: 0.0, w: 600.0, h: 800.0 };
+const RIGHT: Rect = Rect { x: 640.0, y: 0.0, w: 600.0, h: 800.0 };
+const BUY: Rect = Rect { x: 100.0, y: 300.0, w: 160.0, h: 40.0 };
+const CHAPTER: Rect = Rect { x: 740.0, y: 300.0, w: 160.0, h: 40.0 };
+
+fn shop_page() -> FakeWindow {
+    page(1, "Chrome", "Shop", LEFT, "Place order")
+}
+
+fn thesis_page() -> FakeWindow {
+    page(2, "Code", "Thesis", RIGHT, "Chapter two")
+}
+
+/// A shop route to one agent, everything else to the other.
+fn two_agents(dir: &Path, c: &mut Config) {
+    for name in ["web", "paper"] {
+        let project = dir.join(name);
+        std::fs::create_dir_all(&project).unwrap();
+        c.agents.push(Agent {
+            name: name.into(),
+            kind: AgentKind::Command,
+            project: project.display().to_string(),
+            command: vec![std::env::current_exe().unwrap().display().to_string(), "{handoff}".into()],
+            ..Agent::default()
+        });
+    }
+    c.routes.push(Route { title: "Shop".into(), agent: "web".into(), ..Route::default() });
+    c.routing.default_agent = "paper".into();
+}
+
+#[test]
+fn a_mark_belongs_to_the_window_under_it() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.platform.window = Some(shop_page());
+    s.platform.background = vec![thesis_page()];
+    s.wait(600);
+    s.drag(&loop_around(CHAPTER), true);
+    let mark = &marks(&s)[0];
+    assert_eq!(mark.window.as_ref().unwrap().title, "Thesis");
+    assert_eq!(mark.elements[0].name, "Chapter two");
+    let shot = &current(&s).screenshots[mark.screenshot.unwrap() as usize - 1];
+    assert_eq!(shot.window.as_ref().unwrap().title, "Thesis");
+}
+
+#[test]
+fn a_private_window_behind_is_neither_read_nor_marked() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.platform.window = Some(shop_page());
+    s.platform.background = vec![page(9, "KeePassXC", "SECRET-TITLE", RIGHT, "SECRET-ENTRY")];
+    s.wait(600);
+    let queries = s.platform.queries;
+    s.drag(&loop_around(CHAPTER), true);
+    s.click(CHAPTER.center());
+    assert_eq!(s.platform.queries, queries);
+    assert!(marks(&s).is_empty() && said(&s, "Private app: not marked"));
+    stop(&mut s);
+    assert!(!all_text(&t.0.join("sessions")).contains("SECRET"));
+}
+
+#[test]
+fn nothing_said_while_a_private_app_is_in_front_is_recorded() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| c.voice.enabled = true);
+    let spoken_before = s.now;
+    s.wait(1000);
+    s.platform.window.as_mut().unwrap().info.app = "1Password".into();
+    s.wait(300);
+    assert!(!s.platform.listening, "no audio leaves while a private app is in front");
+    s.say("my master password is hunter2", 1000, RemarkSource::Voice);
+    // Started before the switch, but delivered after it: it may hold anything.
+    s.send(Input::Remark {
+        text: "and hunter3".into(),
+        source: RemarkSource::Voice,
+        started_unix_ms: spoken_before,
+    });
+    s.command(Command::Note);
+    assert_eq!(s.platform.notes_opened, 0);
+    let spoken_inside = s.now;
+    s.platform.window.as_mut().unwrap().info.app = "Code".into();
+    s.wait(500);
+    assert!(s.platform.listening);
+    // Recognised late, after the private app was left.
+    s.send(Input::Remark {
+        text: "hunter4".into(),
+        source: RemarkSource::Voice,
+        started_unix_ms: spoken_inside,
+    });
+    s.say("back to work", 500, RemarkSource::Voice);
+    assert!(said(&s, "not recorded"));
+    let session = stop(&mut s);
+    assert_eq!(session.remarks.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["back to work"]);
+    assert!(!all_text(&t.0.join("sessions")).contains("hunter"));
+}
+
+#[test]
+fn words_belong_to_the_window_in_front_when_they_began() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| {
+        two_agents(&t.0, c);
+        c.routes.push(Route { title: "Thesis".into(), agent: "paper".into(), ..Route::default() });
+    });
+    s.platform.window = Some(shop_page());
+    s.wait(600);
+    s.drag(&loop_around(BUY), true);
+    s.wait(4000);
+    s.platform.window = Some(thesis_page());
+    s.wait(3000);
+    // About the thesis, after a mark in the shop which goes elsewhere.
+    let started_unix_ms = s.now;
+    s.wait(1000);
+    s.platform.window = Some(shop_page());
+    s.wait(600);
+    s.send(Input::Remark { text: "too long".into(), source: RemarkSource::Voice, started_unix_ms });
+    let r = &current(&s).remarks[0];
+    assert_eq!(r.window.as_ref().unwrap().title, "Thesis");
+    assert_eq!(r.mark, None);
+}
+
+#[test]
+fn a_mark_is_still_talked_about_from_a_window_without_a_route() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.platform.window = Some(shop_page());
+    s.wait(600);
+    s.drag(&loop_around(BUY), true);
+    s.wait(3000);
+    s.platform.window = Some(thesis_page());
+    s.wait(3000);
+    s.say("compare with this", 500, RemarkSource::Voice);
+    assert_eq!(current(&s).remarks[0].linked_by.as_deref(), Some("after"));
+}
+
+#[test]
+fn a_remark_records_what_was_pointed_at_when_it_began() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| c.voice.enabled = true);
+    s.platform.window = Some(shop_page());
+    s.wait(600);
+    s.glide(&path(&[p(500.0, 600.0), BUY.center()]));
+    s.wait(1000);
+    let started_unix_ms = s.now;
+    s.wait(500);
+    // Speech arrives late: by then the pointer and the page are elsewhere.
+    s.click(BUY.center());
+    s.platform.window.as_mut().unwrap().elements.clear();
+    s.glide(&path(&[BUY.center(), p(500.0, 100.0)]));
+    s.wait(1000);
+    s.send(Input::Remark {
+        text: "this one is too small".into(),
+        source: RemarkSource::Voice,
+        started_unix_ms,
+    });
+    assert!(said(&s, "pointing at button \"Place order\""));
+    let session = stop(&mut s);
+    let r = &session.remarks[0];
+    assert!(r.pointer.unwrap().distance(BUY.center()) < 2.0, "{:?}", r.pointer);
+    assert_eq!(r.pointed.as_ref().unwrap().name, "Place order");
+    let shot = &session.screenshots[r.screenshot.unwrap() as usize - 1];
+    assert!(s.engine.last_bundle().unwrap().join(&shot.file).is_file());
+    assert_eq!(shot.window.as_ref().unwrap().title, "Shop");
+}
+
+#[test]
+fn pointing_while_moving_counts_where_the_pointer_arrives() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| c.voice.enabled = true);
+    s.platform.window = Some(shop_page());
+    s.wait(1500);
+    s.glide(&[p(500.0, 600.0)]);
+    let started_unix_ms = s.now;
+    s.glide(&path(&[p(500.0, 600.0), BUY.center()]));
+    s.wait(1500);
+    s.send(Input::Remark { text: "this".into(), source: RemarkSource::Voice, started_unix_ms });
+    assert_eq!(current(&s).remarks[0].pointed.as_ref().unwrap().name, "Place order");
+}
+
+#[test]
+fn a_typed_note_records_what_was_pointed_at_when_it_was_opened() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.glide(&[SAVE.center()]);
+    s.command(Command::Note);
+    let started_unix_ms = s.now;
+    s.glide(&[p(300.0, 700.0)]);
+    s.wait(200_000);
+    s.send(Input::Remark { text: "rename it".into(), source: RemarkSource::Typed, started_unix_ms });
+    let r = &current(&s).remarks[0];
+    assert_eq!(r.pointed.as_ref().unwrap().name, "Save");
+    assert!(r.screenshot.is_some());
+}
+
+#[test]
+fn another_agents_window_under_the_pointer_is_not_read_into_a_remark() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| {
+        two_agents(&t.0, c);
+        c.voice.enabled = true;
+    });
+    s.platform.window = Some(shop_page());
+    s.platform.background = vec![thesis_page()];
+    s.wait(600);
+    s.glide(&[CHAPTER.center()]);
+    s.wait(1500);
+    s.say("hmm", 500, RemarkSource::Voice);
+    let r = &current(&s).remarks[0];
+    assert!(r.pointer.is_some() && r.pointed.is_none());
+}
+
+#[test]
+fn a_snapshot_of_an_unchanged_screen_is_still_recorded() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.command(Command::Snapshot);
+    let shots = &current(&s).screenshots;
+    assert_eq!(shots.iter().map(|x| x.reason.as_str()).collect::<Vec<_>>(), ["start", "manual"]);
+    assert_ne!(shots[0].file, shots[1].file);
+}
+
+#[test]
+fn words_after_an_undo_do_not_stick_to_the_withdrawn_mark() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    let close = Rect::new(700.0, 600.0, 120.0, 40.0);
+    circle_save(&mut s);
+    s.wait(4000);
+    s.say("this is wrong", 1000, RemarkSource::Voice);
+    s.wait(500);
+    s.drag(&loop_around(close), true);
+    s.command(Command::Undo);
+    s.wait(500);
+    s.say("make this bigger", 500, RemarkSource::Voice);
+    let linked = |s: &Script, i: usize| current(s).remarks[i].mark;
+    // Said after the undo: about the mark that stands.
+    assert_eq!(linked(&s, 1), Some(1));
+
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.say("this is wrong", 1000, RemarkSource::Voice);
+    s.wait(500);
+    s.drag(&loop_around(close), true);
+    s.command(Command::Undo);
+    assert_eq!(linked(&s, 0), Some(1), "kept until something replaces the mark");
+    s.wait(6000);
+    circle_save(&mut s);
+    assert_eq!(linked(&s, 0), Some(2), "the redrawn mark gets the words");
+}
+
+#[test]
+fn a_changing_title_is_not_pictured_every_time() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    for second in 0..60 {
+        let window = s.platform.window.as_mut().unwrap();
+        window.info.title = format!("({second}) Inbox");
+        s.wait(1000);
+    }
+    let pictured = |s: &Script| current(s).screenshots.iter().filter(|x| x.reason == "window").count();
+    assert!((1..=2).contains(&pictured(&s)), "{}", pictured(&s));
+    // The last title still gets its picture, and another window at once.
+    let before = pictured(&s);
+    s.wait(30_000);
+    assert_eq!(pictured(&s), before + 1);
+    s.platform.window = Some(shop_page());
+    s.wait(600);
+    assert_eq!(pictured(&s), before + 2);
+}
+
+#[test]
+fn slow_element_walks_are_previewed_less_often() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.platform.walk_delay = std::time::Duration::from_millis(150);
+    let queries = s.platform.queries;
+    // Two seconds of dragging: without waiting, about 13 previews.
+    let stroke: Vec<Point> = (0..100).map(|i| p(200.0 + 3.0 * i as f64, 300.0)).collect();
+    s.send(Input::ButtonDown { pos: stroke[0], button: 0, mark: true });
+    s.glide(&stroke);
+    let walks = s.platform.queries - queries;
+    assert!((1..=4).contains(&walks), "{walks}");
+}
+
+#[test]
+fn gesture_sizes_are_in_logical_pixels() {
+    let t = Temp::new();
+    // 60 screen units across is a loop at 100 %, a tremble at 200 %.
+    let small: Vec<Point> = (0..=40)
+        .map(|i| f64::from(i) / 40.0 * std::f64::consts::TAU * 1.02)
+        .map(|a| p(500.0 + 30.0 * a.cos(), 500.0 + 25.0 * a.sin()))
+        .collect();
+    let mut s = start(&t.0);
+    s.glide(&small);
+    assert_eq!(marks(&s).len(), 1);
+    let mut s = start(&t.0);
+    s.platform.scale = 2.0;
+    s.glide(&small);
+    assert!(marks(&s).is_empty());
+
+    // Twice the size is the same loop there, recorded in screen units.
+    let large: Vec<Point> = small.iter().map(|q| p(2.0 * q.x - 400.0, 2.0 * q.y - 500.0)).collect();
+    s.glide(&large);
+    let mark = &marks(&s)[0];
+    assert!(mark.strokes[0].iter().all(|q| large.contains(q) || mark.bounds.expand(1.0).contains(*q)));
+    assert!((mark.bounds.w - 120.0).abs() < 3.0, "{:?}", mark.bounds);
+
+    // 16 units of drag are 8 logical pixels: a click, not a line.
+    s.send(Input::ButtonDown { pos: SAVE.center(), button: 0, mark: true });
+    s.send(Input::ButtonUp { pos: p(SAVE.center().x + 16.0, SAVE.center().y), button: 0, mark: true });
+    assert_eq!(marks(&s)[1].gesture, Gesture::Point);
+    assert_eq!(marks(&s)[1].elements[0].bounds, SAVE);
+}
+
+#[test]
+fn a_line_through_text_is_a_strike_through() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    let line = s.platform.window.as_ref().unwrap().texts[2].rect;
+    let y = line.center().y;
+    s.drag(&path(&[p(line.x, y), p(line.right(), y)]), true);
+    assert_eq!(marks(&s)[0].gesture, Gesture::StrikeThrough);
+    s.wait(2000);
+    let under = line.bottom() + 2.0;
+    s.drag(&path(&[p(line.x, under), p(line.right(), under)]), true);
+    assert_eq!(marks(&s)[1].gesture, Gesture::Underline);
+}
+
+#[test]
+fn voice_can_be_switched_with_and_without_a_session() {
+    let t = Temp::new();
+    let mut s = Script::new(config(&t.0), NOW);
+    s.platform.window = Some(plan(&t.0));
+    assert!(!s.engine.voice_enabled());
+    s.command(Command::ToggleVoice);
+    assert!(s.engine.voice_enabled() && said(&s, "the next session listens"));
+    assert!(!s.platform.listening, "nothing is heard outside a session");
+    s.command(Command::ToggleSession);
+    assert!(s.platform.listening && said(&s, "Recording, listening"));
+    s.command(Command::ToggleVoice);
+    assert!(!s.platform.listening && !s.engine.voice_enabled());
+    assert!(said(&s, "Voice off: ctrl+alt+shift+n types a remark"));
+    s.command(Command::ToggleVoice);
+    assert!(s.platform.listening && said(&s, "Voice on: listening"));
+}
+
+#[test]
+fn notices_show_without_a_session() {
+    let t = Temp::new();
+    let mut s = Script::new(config(&t.0), NOW);
+    s.send(Input::Notice { text: "Voice input stopped".into() });
+    assert!(said(&s, "Voice input stopped"));
+}
+
+#[test]
+fn originals_are_found_in_the_project_of_the_windows_agent() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| {
+        two_agents(&t.0, c);
+        c.sources.roots.clear();
+    });
+    std::fs::write(t.0.join("web").join("checkout.html"), "<button>Place order</button>\n").unwrap();
+    std::fs::write(t.0.join("paper").join("notes.html"), "<button>Place order</button>\n").unwrap();
+    s.platform.window = Some(shop_page());
+    s.wait(600);
+    s.drag(&loop_around(BUY), true);
+    let found: Vec<&str> = marks(&s)[0].sources.iter().map(|r| r.path.as_str()).collect();
+    assert!(found.iter().any(|f| f.ends_with("checkout.html")), "{found:?}");
+    assert!(!found.iter().any(|f| f.ends_with("notes.html")), "another agent's file: {found:?}");
+}
+
+#[test]
+fn the_config_file_is_read_again_and_a_broken_one_stops_the_start() {
+    let t = Temp::new();
+    let file = t.0.join("config.toml");
+    let out = t.0.join("sessions").display().to_string();
+    let good = format!("[output]\ndir = '{out}'\n[capture]\nexclude_apps = ['Code']\n");
+    let mut s = Script::new(config(&t.0), NOW);
+    s.engine = Engine::with_config_file(config(&t.0), file.clone());
+    s.platform.window = Some(plan(&t.0));
+    std::fs::write(&file, &good).unwrap();
+    s.command(Command::ToggleSession);
+    assert!(s.platform.scene().hud.iter().any(|l| l.contains("nothing is captured")), "the file applies");
+    s.command(Command::StopWithoutSending);
+
+    std::fs::write(&file, "[[agents]]\nname = \"a\"\nproject = \"C:\\Users\\me\"\n").unwrap();
+    s.command(Command::ToggleSession);
+    assert!(!s.engine.is_recording());
+    let hud = s.platform.scene().hud.join("\n");
+    assert!(hud.contains("config.toml") && hud.contains("line 3") && hud.contains("single quotes"), "{hud}");
+
+    // Gone: the settings read before stay, not the defaults.
+    std::fs::remove_file(&file).unwrap();
+    s.command(Command::ToggleSession);
+    assert!(s.engine.is_recording() && said(&s, "config file is gone"));
+    assert_eq!(s.engine.config().capture.exclude_apps, ["Code"]);
+}
+
+#[test]
+fn the_last_session_can_be_sent_later() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    s.command(Command::SendLast);
+    assert!(said(&s, "No finished session"));
+    circle_save(&mut s);
+    s.command(Command::StopWithoutSending);
+    assert!(said(&s, "Send last session") && s.platform.clipboard.is_none());
+    s.command(Command::SendLast);
+    assert!(s.platform.clipboard.is_some() && said(&s, &format!("Sending {}", session_id(NOW))));
+
+    // Also after a restart of the app, and not the session that is running.
+    let mut later = Script::new(config(&t.0), NOW + 60_000);
+    later.command(Command::ToggleSession);
+    later.command(Command::SendLast);
+    assert!(said(&later, &format!("Sending {}", session_id(NOW))));
+}
+
+#[test]
+fn sending_while_the_last_words_are_awaited_sends_once_they_are_in() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| c.voice.enabled = true);
+    circle_save(&mut s);
+    s.command(Command::StopWithoutSending);
+    s.command(Command::SendLast);
+    assert!(s.platform.clipboard.is_none());
+    s.wait(2000);
+    assert!(s.platform.clipboard.is_some());
+}
+
+#[test]
+fn one_agent_that_cannot_be_prepared_does_not_hold_back_the_other() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| {
+        two_agents(&t.0, c);
+        c.agents[1].project = t.0.join("missing").display().to_string();
+    });
+    s.platform.window = Some(shop_page());
+    s.wait(600);
+    s.drag(&loop_around(BUY), true);
+    s.platform.window = Some(thesis_page());
+    s.wait(600);
+    s.drag(&loop_around(CHAPTER), true);
+    s.command(Command::ToggleSession);
+    assert_eq!(s.platform.launches.len(), 1);
+    assert!(said(&s, "paper: ") && said(&s, "Sent 1 mark to web"));
 }

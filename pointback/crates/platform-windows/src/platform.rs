@@ -11,6 +11,7 @@ use pointback_core::handoff::LaunchPlan;
 use pointback_core::model::{Element, Screenshot, TextContext, WindowInfo};
 use pointback_core::platform::{Platform, Scene};
 use pointback_core::render::{self, Font};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,7 +24,6 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SendMessageTimeoutW,
 const FRAME: Duration = Duration::from_millis(33);
 
 struct Document {
-    window: u64,
     title: String,
     read: Instant,
     /// How long the reading stays valid: longer for slow applications.
@@ -40,8 +40,11 @@ pub struct WinPlatform {
     pending: Option<Scene>,
     shown: Option<(Vec<Monitor>, Scene)>,
     drawn: Instant,
-    documents: Option<Document>,
+    /// By window: what is under a mark need not be in the front window.
+    documents: HashMap<u64, Document>,
     exclude: Vec<String>,
+    /// The hotkey named when voice stops.
+    note_key: String,
     voice: Option<Voice>,
 }
 
@@ -52,7 +55,7 @@ impl WinPlatform {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        Self {
+        let mut platform = Self {
             queue,
             link,
             uia: Uia::new(),
@@ -60,10 +63,19 @@ impl WinPlatform {
             pending: None,
             shown: None,
             drawn: Instant::now(),
-            documents: None,
-            exclude: config.capture.exclude_apps.iter().map(|a| a.to_lowercase()).collect(),
+            documents: HashMap::new(),
+            exclude: Vec::new(),
+            note_key: String::new(),
             voice: None,
-        }
+        };
+        platform.configure(config);
+        platform
+    }
+
+    /// Take over the settings this backend keeps its own copy of.
+    pub fn configure(&mut self, config: &Config) {
+        self.exclude = config.capture.exclude_apps.iter().map(|a| a.to_lowercase()).collect();
+        self.note_key = config.hotkeys.note.clone();
     }
 
     /// Draw a presented scene. Without `force`, rate limited.
@@ -109,52 +121,67 @@ impl WinPlatform {
         self.exclude.iter().any(|x| !x.is_empty() && app.contains(x))
     }
 
+    /// Whether the window that shows at `p` belongs to an excluded app. Nothing
+    /// in it may be asked about, even while another app is in front.
+    fn private_at(&self, p: Point) -> bool {
+        win::window_at(p).is_some_and(|h| self.excluded(&win::app_of(h).1))
+    }
+
     /// Document path and web address of a window, read at most every two
     /// seconds (less often where reading is slow) unless its title changes.
     fn locate(&mut self, window: &mut WindowInfo) {
         if self.excluded(&window.app) {
             return;
         }
-        let fresh = self
-            .documents
-            .as_ref()
-            .is_some_and(|d| d.window == window.id && d.title == window.title && d.read.elapsed() < d.keep);
-        if !fresh {
+        let known = self.documents.get(&window.id).filter(|d| d.title == window.title);
+        if known.is_none_or(|d| d.read.elapsed() >= d.keep) {
             let started = Instant::now();
-            let (mut document, url) = match &self.uia {
+            let (document, mut url) = match &self.uia {
                 Ok(uia) => uia.location(HWND(window.id as *mut _)),
                 Err(_) => (None, None),
             };
-            document = document.or_else(|| path_in_title(&window.title));
-            let mut url = url;
+            // Only files that exist, and no waiting for a drive that is gone.
+            let exists = |path: &String| win::is_file_soon(path);
+            // A web page chooses its own title, so a browser's title never names a file.
+            let from_title = || path_in_title(&window.title).filter(|_| !is_browser(&window.app)).filter(exists);
+            let mut document = document.filter(exists).or_else(from_title);
             // One unanswered lookup must not look like a change of page.
-            if let Some(last) = self.documents.as_ref().filter(|d| d.window == window.id && d.title == window.title) {
-                if document.is_none() && url.is_none() {
-                    (document, url) = (last.document.clone(), last.url.clone());
-                }
+            if let Some(last) = known.filter(|_| document.is_none() && url.is_none()) {
+                (document, url) = (last.document.clone(), last.url.clone());
             }
-            self.documents = Some(Document {
-                window: window.id,
-                title: window.title.clone(),
-                read: Instant::now(),
-                keep: (started.elapsed() * 50).clamp(Duration::from_secs(2), Duration::from_secs(30)),
-                document,
-                url,
-            });
+            if self.documents.len() >= 32 {
+                self.documents.clear();
+            }
+            self.documents.insert(
+                window.id,
+                Document {
+                    title: window.title.clone(),
+                    read: Instant::now(),
+                    keep: (started.elapsed() * 50).clamp(Duration::from_secs(2), Duration::from_secs(30)),
+                    document,
+                    url,
+                },
+            );
         }
-        if let Some(d) = &self.documents {
+        if let Some(d) = self.documents.get(&window.id) {
             window.document = d.document.clone();
             window.url = d.url.clone();
         }
     }
 
-    fn with_document(&self, text: Option<TextContext>) -> Option<TextContext> {
+    fn with_document(&self, window: Option<HWND>, text: Option<TextContext>) -> Option<TextContext> {
         let mut text = text?;
-        if let Some(d) = &self.documents {
+        if let Some(d) = window.and_then(|h| self.documents.get(&(h.0 as u64))) {
             text.document = text.document.or_else(|| d.document.clone()).or_else(|| d.url.clone());
         }
         Some(text)
     }
+}
+
+fn is_browser(app: &str) -> bool {
+    let app = app.to_ascii_lowercase();
+    let names = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "chromium"];
+    names.iter().any(|name| app.strip_suffix(".exe").unwrap_or(&app) == *name)
 }
 
 /// A full file path shown in a window title, as many editors do.
@@ -162,9 +189,7 @@ fn path_in_title(title: &str) -> Option<String> {
     let start = title.as_bytes().windows(3).position(|w| w[0].is_ascii_alphabetic() && w[1] == b':' && w[2] == b'\\')?;
     let rest = &title[start..];
     let end = [" - ", " \u{2013} ", " \u{2014} ", " [", " (", "*"].iter().filter_map(|s| rest.find(s)).min();
-    let path = rest[..end.unwrap_or(rest.len())].trim();
-    // Only local drives: a dead network share could block the test.
-    std::path::Path::new(path).is_file().then(|| path.to_string())
+    Some(rest[..end.unwrap_or(rest.len())].trim().to_string())
 }
 
 /// The display that shows the feedback lines: where the newest mark is, else
@@ -229,6 +254,16 @@ impl Platform for WinPlatform {
         Some(info)
     }
 
+    fn window_at(&mut self, p: Point) -> Option<WindowInfo> {
+        let mut info = win::info(win::window_at(p)?);
+        self.locate(&mut info);
+        Some(info)
+    }
+
+    fn ui_scale(&mut self, p: Point) -> f64 {
+        win::scale_at(p)
+    }
+
     fn capture(&mut self, around: Point) -> Result<Screenshot, String> {
         let hide = self.link.hide_to_capture.load(Ordering::SeqCst);
         if hide {
@@ -236,7 +271,11 @@ impl Platform for WinPlatform {
         } else {
             self.flush(true);
         }
-        let shot = capture::display(around);
+        let mut shot = capture::display(around);
+        // Asked right after the pixels were copied, while the windows are as shown.
+        if let (Ok(shot), false) = (&mut shot, self.exclude.is_empty()) {
+            capture::black_out(shot, &win::private_stack(|app| self.excluded(app)));
+        }
         if hide {
             self.hide_overlay(false);
         }
@@ -244,22 +283,31 @@ impl Platform for WinPlatform {
     }
 
     fn element_at(&mut self, p: Point) -> Option<Element> {
+        if self.private_at(p) {
+            return None;
+        }
         self.uia.as_ref().ok()?.element_at(p)
     }
 
     fn elements_in(&mut self, area: Rect) -> Vec<Element> {
         self.flush(true);
+        if self.private_at(area.center()) {
+            return Vec::new();
+        }
         self.uia.as_ref().map(|u| u.elements_in(area)).unwrap_or_default()
     }
 
     fn text_in(&mut self, area: Rect) -> Option<TextContext> {
+        if self.private_at(area.center()) {
+            return None;
+        }
         let text = self.uia.as_ref().ok()?.text_in(area);
-        self.with_document(text)
+        self.with_document(win::window_at(area.center()), text)
     }
 
     fn selected_text(&mut self) -> Option<TextContext> {
         let text = self.uia.as_ref().ok()?.selected_text();
-        self.with_document(text)
+        self.with_document(self.link.target(), text)
     }
 
     fn present(&mut self, scene: &Scene) {
@@ -279,7 +327,7 @@ impl Platform for WinPlatform {
             self.voice = None;
         } else if self.voice.is_none() {
             self.flush(true);
-            self.voice = Some(Voice::start(language, self.queue.clone())?);
+            self.voice = Some(Voice::start(language, &self.note_key, self.queue.clone())?);
         }
         Ok(())
     }

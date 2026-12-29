@@ -1,8 +1,13 @@
 //! Labelled nodes and edges of draw.io, SVG and Mermaid diagrams.
 
+use super::files::percent_decode;
 use super::text::{normalise, strip_html};
 use roxmltree::{Document, Node, ParsingOptions};
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+/// Compressed pages may unpack to this much in all.
+const MAX_UNPACKED: usize = 16 << 20;
 
 /// A visible label and what carries it.
 pub struct Item {
@@ -60,7 +65,66 @@ pub fn is_drawio(content: &str) -> bool {
     head.contains("<mxfile") || head.contains("<mxGraphModel")
 }
 
-/// Uncompressed draw.io XML. `None` if it cannot be parsed.
+/// draw.io can store a page as base64 of the raw deflate of its percent-encoded
+/// XML. Such pages are written out in place, so that they are searched like
+/// plain ones. The XML goes on the line of its `<diagram>` element and later
+/// lines keep their numbers. The flag is true if a page could not be read.
+pub fn expand(content: &str) -> (Cow<'_, str>, bool) {
+    let Some(doc) = parse(content) else { return (content.into(), false) };
+    let (mut out, mut done, mut failed) = (String::new(), 0, false);
+    let mut room = MAX_UNPACKED;
+    for page in doc.descendants().filter(|n| n.has_tag_name("diagram") && !n.children().any(|c| c.is_element())) {
+        let Some(node) = page.first_child().filter(|c| c.text().is_some_and(|t| !t.trim().is_empty())) else {
+            continue;
+        };
+        let Some(xml) = unpack(node.text().unwrap_or(""), room) else {
+            failed = true;
+            continue;
+        };
+        room = room.saturating_sub(xml.len());
+        let range = node.range();
+        out.push_str(&content[done..range.start]);
+        out.push_str(&xml.replace(['\r', '\n'], " "));
+        out.extend(content[range.clone()].chars().filter(|&c| c == '\n'));
+        done = range.end;
+    }
+    if done == 0 {
+        return (content.into(), failed);
+    }
+    out.push_str(&content[done..]);
+    (out.into(), failed)
+}
+
+fn unpack(text: &str, limit: usize) -> Option<String> {
+    let packed = base64(text)?;
+    let bytes = miniz_oxide::inflate::decompress_to_vec_with_limit(&packed, limit).ok()?;
+    let xml = percent_decode(std::str::from_utf8(&bytes).ok()?);
+    xml.trim_start().starts_with('<').then_some(xml)
+}
+
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0);
+    for c in text.bytes().filter(|c| !c.is_ascii_whitespace() && *c != b'=') {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// draw.io XML with its pages written out. `None` if it cannot be parsed.
 pub fn drawio(content: &str) -> Option<Diagram> {
     struct Cell {
         id: String,

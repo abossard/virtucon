@@ -2,12 +2,14 @@
 //! messages; it sends UI work back to the main queue.
 
 use crate::ax::Ax;
+use crate::helpers::{newest_session, premultiply};
+use crate::input::will_record;
 use crate::overlay::{self, Frame};
+use crate::screen::Win;
 use crate::speech::{self, Speech};
 use crate::utterance::Utterance;
-use crate::{agent, capture, screen, tap, ui};
+use crate::{agent, capture, perms, screen, tap, ui};
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::NSApplication;
 use pointback_core::config::Config;
 use pointback_core::engine::Engine;
 use pointback_core::geom::{Point, Rect};
@@ -15,13 +17,17 @@ use pointback_core::handoff::LaunchPlan;
 use pointback_core::model::{Element, RemarkSource, Screenshot, TextContext, WindowInfo};
 use pointback_core::platform::{Command, Input, Platform, Scene};
 use pointback_core::render::{self, Font};
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, SendError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TICK: Duration = Duration::from_millis(100);
 /// Shortest time between two overlay pictures.
 const FRAME: Duration = Duration::from_millis(33);
+
+/// Set when the worker has saved everything and the app may end.
+pub static DONE: AtomicBool = AtomicBool::new(false);
 
 pub enum Msg {
     /// `at` is when the event happened, in Unix milliseconds.
@@ -34,7 +40,14 @@ pub enum Msg {
         text: String,
         started: u64,
     },
+    /// Show a folder in the Finder.
+    Open(Folder),
     Quit,
+}
+
+pub enum Folder {
+    Sessions,
+    LastSession,
 }
 
 pub fn now_ms() -> u64 {
@@ -50,17 +63,20 @@ pub struct MacPlatform {
     scene: Scene,
     dirty: bool,
     drawn: Instant,
+    /// The displays the overlay is on; `None` while it is hidden.
+    shown_on: Option<Vec<screen::Display>>,
 }
 
 impl MacPlatform {
     pub fn new(tx: Sender<Msg>) -> Self {
         let own_pid = std::process::id() as i32;
         let heard = tx.clone();
+        let failed = tx.clone();
         let speech = Speech::new(
             move |u| drop(heard.send(Msg::Spoken(u))),
-            |problem| {
-                eprintln!("pointback: {problem}");
-                ui::show_problem(problem);
+            move |text| {
+                eprintln!("pointback: {text}");
+                let _ = failed.send(Msg::Input { at: now_ms(), input: Input::Notice { text } });
             },
         );
         Self {
@@ -72,6 +88,7 @@ impl MacPlatform {
             scene: Scene::default(),
             dirty: false,
             drawn: Instant::now(),
+            shown_on: None,
         }
     }
 
@@ -81,18 +98,42 @@ impl MacPlatform {
         self.drawn = Instant::now();
         let s = &self.scene;
         if !s.recording && s.strokes.is_empty() && s.highlights.is_empty() && s.hud.is_empty() {
-            ui::on_main(|_| overlay::hide());
+            self.shown_on = None;
+            overlay::present(Vec::new());
             return;
         }
-        let frames: Vec<Frame> = screen::displays()
-            .into_iter()
+        let displays = screen::displays();
+        let frames: Vec<Frame> = displays
+            .iter()
             .map(|d| {
                 let mut image = render::overlay(&self.scene, d.bounds, d.scale, self.font.as_ref());
                 premultiply(&mut image.rgba);
                 Frame { bounds: d.bounds, image }
             })
             .collect();
-        ui::on_main(move |mtm| overlay::show(mtm, &frames));
+        self.shown_on = Some(displays);
+        overlay::present(frames);
+    }
+
+    /// Draw again when a display was added, removed or moved: a picture that
+    /// does not change would stay as it was.
+    fn check_displays(&mut self) {
+        if self.shown_on.as_ref().is_some_and(|shown| *shown != screen::displays()) {
+            self.dirty = true;
+        }
+    }
+
+    fn info(&mut self, win: Win, or_focused: bool) -> WindowInfo {
+        let (title, document, url) = self.ax.window_details(&win, or_focused);
+        WindowInfo {
+            id: u64::from(win.id),
+            pid: win.pid as u32,
+            app: win.owner,
+            title: title.unwrap_or(win.name),
+            bounds: win.bounds,
+            document,
+            url,
+        }
     }
 
     /// How long the worker may sleep, at most `limit`.
@@ -105,15 +146,6 @@ impl MacPlatform {
     }
 }
 
-fn premultiply(rgba: &mut [u8]) {
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        if alpha != 255 {
-            pixel[..3].iter_mut().for_each(|c| *c = ((u16::from(*c) * alpha + 127) / 255) as u8);
-        }
-    }
-}
-
 impl Platform for MacPlatform {
     fn name(&self) -> &'static str {
         "macos"
@@ -121,16 +153,13 @@ impl Platform for MacPlatform {
 
     fn active_window(&mut self) -> Option<WindowInfo> {
         let win = screen::front_window(self.own_pid)?;
-        let (title, document, url) = self.ax.window_details(&win);
-        Some(WindowInfo {
-            id: u64::from(win.id),
-            pid: win.pid as u32,
-            app: win.owner,
-            title: title.unwrap_or(win.name),
-            bounds: win.bounds,
-            document,
-            url,
-        })
+        Some(self.info(win, true))
+    }
+
+    fn window_at(&mut self, p: Point) -> Option<WindowInfo> {
+        let win = screen::window_at(p, self.own_pid)?;
+        let front = screen::front_window(self.own_pid).is_some_and(|front| front.id == win.id);
+        Some(self.info(win, front))
     }
 
     fn capture(&mut self, around: Point) -> Result<Screenshot, String> {
@@ -149,7 +178,7 @@ impl Platform for MacPlatform {
 
     fn text_in(&mut self, area: Rect) -> Option<TextContext> {
         let mut context = self.ax.text_in(area)?;
-        context.document = self.active_window().and_then(|w| w.document.or(w.url));
+        context.document = self.window_at(area.center()).and_then(|w| w.document.or(w.url));
         Some(context)
     }
 
@@ -194,30 +223,65 @@ impl Platform for MacPlatform {
 struct Worker {
     engine: Engine,
     platform: MacPlatform,
+    /// What the tap and the menu were last told.
     recording: bool,
+    voice: bool,
 }
 
 impl Worker {
     fn feed(&mut self, at: u64, input: Input) {
+        self.handle(at, input);
+        self.sync();
+    }
+
+    fn handle(&mut self, at: u64, input: Input) {
         let (engine, platform) = (&mut self.engine, &mut self.platform);
         // A bug in one step must not end the recording of the rest.
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine.handle(at, input, platform);
-            engine.is_recording()
-        }));
-        match done {
-            Ok(recording) if recording != self.recording => {
-                self.recording = recording;
-                tap::RECORDING.store(recording, Ordering::Relaxed);
-                ui::on_main(move |mtm| ui::set_recording(mtm, recording));
-            }
-            Ok(_) => {}
-            Err(_) => eprintln!("pointback: internal error while handling input"),
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.handle(at, input, platform)));
+        if done.is_err() {
+            eprintln!("pointback: internal error while handling input");
         }
     }
 
+    /// Tell the tap and the menu what the engine now does.
+    fn sync(&mut self) {
+        let recording = self.engine.is_recording();
+        // Stored every time: `take` sets it ahead of a start or stop that may
+        // not happen.
+        tap::RECORDING.store(recording, Ordering::Relaxed);
+        let voice = self.engine.voice_enabled();
+        if (recording, voice) == (self.recording, self.voice) {
+            return;
+        }
+        let started = recording && !self.recording;
+        (self.recording, self.voice) = (recording, voice);
+        self.show_state();
+        if started {
+            self.after_start();
+        }
+    }
+
+    fn show_state(&self) {
+        let (recording, voice) = (self.recording, self.voice);
+        let hotkey = self.engine.config().hotkeys.toggle.clone();
+        ui::on_main(move |mtm| ui::show_state(mtm, recording, voice, &hotkey));
+    }
+
+    fn after_start(&mut self) {
+        // The start may have read a changed config file.
+        let config = self.engine.config().clone();
+        ui::on_main(move |_| tap::reconfigure(config));
+        let missing = perms::check().missing();
+        if !missing.is_empty() {
+            let text = format!("Missing permission: {}. See Permissions help in the menu", missing.join(", "));
+            self.feed(now_ms(), Input::Notice { text });
+        }
+    }
+
+    /// Words change neither recording nor voice, and `flush` must not undo what
+    /// `take` just told the tap, so nothing is synced.
     fn remark(&mut self, text: String, source: RemarkSource, started_unix_ms: u64) {
-        self.feed(now_ms(), Input::Remark { text, source, started_unix_ms });
+        self.handle(now_ms(), Input::Remark { text, source, started_unix_ms });
     }
 
     /// Words still in the recognizer or the note box belong to this session,
@@ -227,9 +291,29 @@ impl Worker {
             self.remark(u.text, RemarkSource::Voice, u.started_unix_ms);
         }
         let (tx, rx) = channel();
-        ui::on_main(move |_| drop(tx.send(ui::take_note())));
-        if let Ok(Some((text, started))) = rx.recv_timeout(Duration::from_millis(500)) {
+        ui::on_main(move |_| {
+            // The worker gave up waiting: the words stay in the box.
+            if let Err(SendError(Some((text, _)))) = tx.send(ui::take_note()) {
+                ui::put_back_note(&text);
+            }
+        });
+        if let Ok(Some((text, started))) = rx.recv_timeout(Duration::from_secs(5)) {
             self.remark(text, RemarkSource::Typed, started);
+        }
+    }
+
+    fn open(&mut self, folder: Folder) {
+        let root = self.engine.config().sessions_dir();
+        let dir = match folder {
+            Folder::Sessions => {
+                let _ = std::fs::create_dir_all(&root);
+                Some(root)
+            }
+            Folder::LastSession => self.engine.last_bundle().map(Path::to_path_buf).or_else(|| newest_session(&root)),
+        };
+        match dir {
+            Some(dir) => ui::on_main(move |_| ui::open_path(&dir)),
+            None => ui::show_problem("There is no session yet.".into()),
         }
     }
 
@@ -237,18 +321,29 @@ impl Worker {
     fn take(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Input { at, input } => {
-                let stops = matches!(input, Input::Command(Command::ToggleSession | Command::StopWithoutSending));
-                if stops && self.recording {
-                    self.flush();
+                // Take or leave drags from now on, not only once the engine is
+                // done.
+                if let Some(next) = will_record(&input, self.recording) {
+                    tap::RECORDING.store(next, Ordering::Relaxed);
+                    if self.recording {
+                        self.flush();
+                    }
                 }
                 self.feed(at, input);
             }
             Msg::Spoken(u) => self.remark(u.text, RemarkSource::Voice, u.started_unix_ms),
             Msg::Note { text, started } => self.remark(text, RemarkSource::Typed, started),
+            Msg::Open(folder) => self.open(folder),
             Msg::Quit => {
                 if self.recording {
+                    tap::RECORDING.store(false, Ordering::Relaxed);
                     self.flush();
                     self.feed(now_ms(), Input::Command(Command::StopWithoutSending));
+                }
+                // A stopped session may still wait for its last words; end
+                // that wait so that it is written out and handed off.
+                if self.engine.session().is_some() {
+                    self.feed(now_ms() + 60_000, Input::Tick);
                 }
                 return false;
             }
@@ -257,18 +352,22 @@ impl Worker {
     }
 }
 
-pub fn run(config: Config, rx: Receiver<Msg>, tx: Sender<Msg>) {
+pub fn run(config: Config, config_path: PathBuf, rx: Receiver<Msg>, tx: Sender<Msg>) {
     // However this thread ends, the tap must stop taking drags and the app must
     // not stay in the menu bar doing nothing.
     struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
             tap::RECORDING.store(false, Ordering::Relaxed);
-            ui::on_main(|mtm| NSApplication::sharedApplication(mtm).terminate(None));
+            DONE.store(true, Ordering::Relaxed);
+            ui::on_main(ui::end_app);
         }
     }
     let _leave = Leave;
-    let mut worker = Worker { engine: Engine::new(config), platform: MacPlatform::new(tx), recording: false };
+    let engine = Engine::with_config_file(config, config_path);
+    let voice = engine.voice_enabled();
+    let mut worker = Worker { engine, platform: MacPlatform::new(tx), recording: false, voice };
+    worker.show_state();
     let mut ticked = Instant::now();
     let mut tried_tap = Instant::now();
     let mut running = true;
@@ -284,6 +383,7 @@ pub fn run(config: Config, rx: Receiver<Msg>, tx: Sender<Msg>) {
             if ticked.elapsed() >= TICK {
                 ticked = Instant::now();
                 worker.feed(now_ms(), Input::Tick);
+                worker.platform.check_displays();
             }
             if worker.platform.dirty && worker.platform.drawn.elapsed() >= FRAME {
                 let platform = &mut worker.platform;

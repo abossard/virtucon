@@ -2,10 +2,17 @@
 
 use pointback_core::geom::{Point, Rect};
 use pointback_core::model::WindowInfo;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -14,8 +21,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, GA_ROOT, GWL_EXSTYLE,
-    GWL_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, WindowFromPoint,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 /// Prefix of the class names of Pointback's own windows.
@@ -158,8 +165,31 @@ pub fn window_at(p: Point) -> Option<HWND> {
         .find(|&h| is_shown(h) && !is_own(h) && ex_style(h) & click_through != click_through && bounds(h).contains(p))
 }
 
+/// What is visible, from the top down: each window's area and whether it
+/// belongs to an app that `private` names. A window that may be see-through
+/// does not count as covering what is below it, so it is left out.
+pub fn private_stack(private: impl Fn(&str) -> bool) -> Vec<(Rect, bool)> {
+    let see_through = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP).0;
+    top_windows()
+        .into_iter()
+        .filter(|&h| is_shown(h) && !is_own(h))
+        .filter_map(|h| {
+            let hidden = private(&app_of(h).1);
+            (hidden || ex_style(h) & see_through == 0).then(|| (bounds(h), hidden))
+        })
+        .collect()
+}
+
 fn is_taskbar(hwnd: HWND) -> bool {
     matches!(class_name(hwnd).as_str(), "Shell_TrayWnd" | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland")
+}
+
+/// Whether the taskbar or its overflow flyout is what shows at `at`.
+pub fn taskbar_at(at: POINT) -> bool {
+    unsafe {
+        let hit = WindowFromPoint(at);
+        !hit.is_invalid() && is_taskbar(GetAncestor(hit, GA_ROOT))
+    }
 }
 
 /// The window the person works in: the foreground window, or, while that is
@@ -189,7 +219,8 @@ fn process_name(pid: u32) -> String {
     }
 }
 
-pub fn info(hwnd: HWND) -> WindowInfo {
+/// Process and executable name of the program a window belongs to.
+pub fn app_of(hwnd: HWND) -> (u32, String) {
     let mut pid = pid(hwnd);
     let mut app = process_name(pid);
     // Store apps are framed by a host process; the app is in a child window.
@@ -199,6 +230,11 @@ pub fn info(hwnd: HWND) -> WindowInfo {
             app = process_name(inner);
         }
     }
+    (pid, app)
+}
+
+pub fn info(hwnd: HWND) -> WindowInfo {
+    let (pid, app) = app_of(hwnd);
     WindowInfo { id: hwnd.0 as u64, pid, app, title: title(hwnd), bounds: bounds(hwnd), document: None, url: None }
 }
 
@@ -213,12 +249,7 @@ pub fn monitors() -> Vec<Monitor> {
     unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
         let list = unsafe { &mut *(list.0 as *mut Vec<Monitor>) };
         if let Some(rect) = monitor_rect(monitor) {
-            let (mut x, mut y) = (96u32, 96u32);
-            let scale = match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
-                Ok(()) if x > 0 => x as f64 / 96.0,
-                _ => 1.0,
-            };
-            list.push(Monitor { rect, scale });
+            list.push(Monitor { rect, scale: scale_of(monitor) });
         }
         true.into()
     }
@@ -229,7 +260,72 @@ pub fn monitors() -> Vec<Monitor> {
     list
 }
 
+/// Display scaling of a monitor: 1.0 at 96 DPI.
+fn scale_of(monitor: HMONITOR) -> f64 {
+    let (mut x, mut y) = (96u32, 96u32);
+    match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
+        Ok(()) if x > 0 => x as f64 / 96.0,
+        _ => 1.0,
+    }
+}
+
+/// Display scaling where `p` is.
+pub fn scale_at(p: Point) -> f64 {
+    scale_of(unsafe { MonitorFromPoint(point_of(p), MONITOR_DEFAULTTONEAREST) })
+}
+
+/// Whether windows can be left out of captures. Before version 2004 the request
+/// is taken but leaves a black area instead.
+pub fn can_exclude_from_capture() -> bool {
+    let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    unsafe { RtlGetVersion(&mut version) }.is_ok() && version.dwBuildNumber >= 19041
+}
+
+/// Whether the file exists, giving up after a moment: a mapped network drive
+/// that is gone can block the question for a long time.
+pub fn is_file_soon(path: &str) -> bool {
+    let path = std::path::PathBuf::from(path);
+    within(Duration::from_millis(250), move || path.is_file())
+}
+
+/// The answer of `check`, or false if it is not there in time. It then finishes
+/// on its own thread; only a few may be left hanging at once.
+fn within(time: Duration, check: impl FnOnce() -> bool + Send + 'static) -> bool {
+    static BUSY: AtomicUsize = AtomicUsize::new(0);
+    if BUSY.fetch_add(1, Ordering::SeqCst) >= 8 {
+        BUSY.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    let (answer, answered) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name("file check".into()).spawn(move || {
+        let found = check();
+        BUSY.fetch_sub(1, Ordering::SeqCst);
+        let _ = answer.send(found);
+    });
+    if spawned.is_err() {
+        BUSY.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    answered.recv_timeout(time) == Ok(true)
+}
+
 pub fn monitor_rect(monitor: HMONITOR) -> Option<Rect> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then(|| rect_of(info.rcMonitor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_check_that_hangs_is_given_up() {
+        let started = std::time::Instant::now();
+        let slow = within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(5));
+            true
+        });
+        assert!(!slow && started.elapsed() < Duration::from_secs(2));
+        assert!(within(Duration::from_secs(2), || true));
+    }
 }

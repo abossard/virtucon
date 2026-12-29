@@ -52,7 +52,8 @@ pub fn locate(
     .into_iter()
     .flatten()
     .filter_map(files::local_path)
-    .find(|p| p.is_file());
+    // The order matters: nothing is asked about a share before it is allowed.
+    .find(|p| !files::remote(p, roots) && p.is_file() && (files::plausible(p) || files::inside(p, roots)));
 
     let mut index = None;
     let list = |index: &mut Option<Vec<PathBuf>>| {
@@ -97,6 +98,16 @@ pub fn locate(
     search.results(&preferred)
 }
 
+/// Whether a document that an application reports may be named to the agent as
+/// a file. Web addresses are no files and pass.
+pub(crate) fn plausible_document(document: &str) -> bool {
+    match files::local_path(document) {
+        Some(path) => files::plausible(&path),
+        // Not absolute, such as "\Users\x" on Windows, can still name a file.
+        None => document.contains("://") || files::plausible(Path::new(document)),
+    }
+}
+
 /// Files under the roots that the window title names.
 fn named_files(title: &files::TitleNames, index: &[PathBuf], roots: &[PathBuf]) -> Vec<PathBuf> {
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
@@ -106,7 +117,7 @@ fn named_files(title: &files::TitleNames, index: &[PathBuf], roots: &[PathBuf]) 
             if name.contains(['/', '\\']) {
                 // A full path in the title, accepted only inside the roots.
                 if let Some(p) = files::local_path(name) {
-                    if p.is_file() && files::inside(&p, roots) {
+                    if !files::remote(&p, roots) && p.is_file() && files::inside(&p, roots) {
                         return vec![p];
                     }
                 } else {
@@ -220,6 +231,8 @@ struct Search<'a> {
     /// Edges of the diagrams that had hits.
     edges: Vec<(String, Edge, Option<String>)>,
     bytes: usize,
+    /// Diagram files with a compressed page that could not be read.
+    unread: HashSet<String>,
 }
 
 impl<'a> Search<'a> {
@@ -257,6 +270,7 @@ impl<'a> Search<'a> {
             after: part(context.map(|t| t.after.as_str())),
             edges: Vec::new(),
             bytes: 0,
+            unread: HashSet::new(),
         }
     }
 
@@ -284,10 +298,23 @@ impl<'a> Search<'a> {
         if !self.open() {
             return;
         }
-        let Some(content) = files::read_text(path, max) else { return };
+        let Some(mut content) = files::read_text(path, max) else { return };
+        let name = path.display().to_string();
+        // Before the cheap test below: compressed pages show no labels.
+        let drawio = format == Format::Drawio || format == Format::Html && diagram::is_drawio(&content);
+        if drawio {
+            let (expanded, failed) = diagram::expand(&content);
+            if failed {
+                self.unread.insert(name.clone());
+            }
+            if let std::borrow::Cow::Owned(expanded) = expanded {
+                content = expanded;
+            }
+        }
         self.bytes += content.len();
         // Minified bundles: a line number would mean nothing.
-        let generated = matches!(format, Format::Code | Format::Data | Format::Html)
+        let generated = !drawio
+            && matches!(format, Format::Code | Format::Data | Format::Html)
             && content.len() > 50_000
             && content.len() / (content.bytes().filter(|&b| b == b'\n').count() + 1) > 1_000;
         if generated && !is_document {
@@ -300,9 +327,8 @@ impl<'a> Search<'a> {
         if !relevant.any(|n| content.contains(&n.key)) {
             return;
         }
-        let name = path.display().to_string();
         match format {
-            Format::Drawio | Format::Svg | Format::Html if format != Format::Html || diagram::is_drawio(&content) => {
+            Format::Drawio | Format::Svg | Format::Html if format != Format::Html || drawio => {
                 let parsed = if format == Format::Svg { diagram::svg(&content) } else { diagram::drawio(&content) };
                 match parsed {
                     Some(d) => {
@@ -463,6 +489,8 @@ impl<'a> Search<'a> {
             .map(|path| SourceRef {
                 path: path.clone(),
                 kind: "document".into(),
+                // Said for a document only; `matched` is empty otherwise.
+                matched: if self.unread.contains(path) { "compressed diagram, not read".into() } else { String::new() },
                 matches: shown.len() as u32,
                 ..SourceRef::default()
             })

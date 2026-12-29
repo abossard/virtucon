@@ -95,6 +95,13 @@ pub fn run(dir: &Path) -> Result<(), String> {
         }
     });
     let middle = window.as_ref().map(|w| w.bounds.center());
+    report.check("window at a point", || {
+        let Some(p) = middle else { return Skip("no ordinary window on screen".into()) };
+        match platform.window_at(p) {
+            Some(w) => Pass(format!("{} '{}' {:?}", w.app, w.title, w.bounds)),
+            None => Fail("no window at the centre of the active one".into()),
+        }
+    });
     report.check("elements", || {
         let Some(p) = middle.filter(|_| have.accessibility) else {
             return Skip("needs Accessibility and a window".into());

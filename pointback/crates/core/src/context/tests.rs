@@ -276,7 +276,8 @@ fn odd_input_does_not_panic() {
 fn documents_of_other_kinds_and_relative_title_paths() {
     let d = Dir::new(&[("src/a.rs", "fn main() {}\n"), ("lib/a.rs", "// x\n"), ("NOTES", "first\nsecond remark\n")]);
     let w = WindowInfo { document: Some(d.path("NOTES")), ..WindowInfo::default() };
-    let found = locate(&[], Some(&w), Some(&marked("second remark")), &[]);
+    // Without an extension it is only read under a root.
+    let found = locate(&d.roots(), Some(&w), Some(&marked("second remark")), &[]);
     assert_eq!((found.len(), found[1].line), (2, Some(2)), "{found:?}");
     // A binary document is referenced, not read.
     let w = WindowInfo { document: Some(d.path("report.docx")), ..WindowInfo::default() };
@@ -324,4 +325,65 @@ fn timing() {
             println!("{label}: {:?}, {:?}", start.elapsed(), found.iter().map(|r| (r.line, r.matches)).collect::<Vec<_>>());
         }
     }
+}
+
+/// What draw.io writes when "compressed" is on.
+fn compressed(xml: &str) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let encoded: String = xml.bytes().map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect();
+    let packed = miniz_oxide::deflate::compress_to_vec(encoded.as_bytes(), 6);
+    packed
+        .chunks(3)
+        .flat_map(|c| {
+            let n = c.iter().enumerate().fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            (0..4).map(move |i| if i <= c.len() { char::from(DIGITS[(n >> (18 - 6 * i) & 63) as usize]) } else { '=' })
+        })
+        .collect()
+}
+
+#[test]
+fn compressed_drawio_pages_are_read() {
+    let model = &DRAWIO[DRAWIO.find("<mxGraphModel").unwrap()..DRAWIO.find("</diagram>").unwrap()];
+    let file = format!("<mxfile>\n<diagram name=\"Checkout\">{}</diagram>\n</mxfile>\n", compressed(model));
+    assert!(!file.contains("address"));
+    let d = Dir::new(&[("flow.drawio", &file)]);
+    let found = locate(&d.roots(), None, None, &[element("shape", "Enter address"), element("shape", "Pay now")]);
+    let got: Vec<_> = found.iter().map(|r| (r.kind.as_str(), r.node_id.as_deref().unwrap(), r.line.unwrap())).collect();
+    // Everything on the line of its page.
+    assert_eq!(got, [("diagram-edge", "n1->n2", 2), ("diagram-node", "n1", 2), ("diagram-node", "n2", 2)]);
+    assert_eq!((found[0].matched.as_str(), titles(&found[0])), ("Enter address -> Pay now", vec!["Checkout"]));
+
+    // A damaged page is said to be unread, and nothing is made up.
+    let d = Dir::new(&[("broken.drawio", "<mxfile><diagram name=\"a\">7VpZc9s4DP41</diagram></mxfile>")]);
+    let w = WindowInfo { document: Some(d.path("broken.drawio")), ..WindowInfo::default() };
+    let found = locate(&[], Some(&w), None, &[element("shape", "Pay now")]);
+    assert_eq!((found.len(), found[0].kind.as_str()), (1, "document"));
+    assert_eq!(found[0].matched, "compressed diagram, not read");
+}
+
+#[test]
+fn a_path_from_a_window_title_is_not_trusted() {
+    let d = Dir::new(&[(".aws/credentials.json", "findme phrase\n"), ("credentials", "findme phrase\n")]);
+    for name in [".aws/credentials.json", "credentials"] {
+        let w = WindowInfo { document: Some(d.path(name)), ..WindowInfo::default() };
+        assert!(locate(&[], Some(&w), Some(&marked("findme phrase")), &[]).is_empty(), "{name}");
+    }
+    // Under a root the person has vouched for the files, but hidden ones stay out.
+    let w = WindowInfo { document: Some(d.path("credentials")), ..WindowInfo::default() };
+    assert!(!locate(&d.roots(), Some(&w), Some(&marked("findme phrase")), &[]).is_empty());
+}
+
+#[test]
+fn shares_are_only_asked_about_when_they_are_roots() {
+    let shares = ["//host/share/a.txt", r"\\host\share\a.txt", r"\\?\UNC\host\share\a.txt", r"\\.\pipe\x"];
+    for path in shares {
+        assert!(files::remote(Path::new(path), &[]), "{path}");
+        assert!(files::remote(Path::new(path), &[PathBuf::from("/home/me")]), "{path}");
+        assert!(!files::plausible(Path::new(path)), "{path}");
+    }
+    let root = [PathBuf::from(r"\\Host\share\docs")];
+    assert!(!files::remote(Path::new("//host/share/docs/a.txt"), &root));
+    assert!(files::remote(Path::new("//host/share/docs-private/a.txt"), &root));
+    assert!(files::remote(Path::new(r"\\host\share\docs\..\a.txt"), &root));
+    assert!(!files::remote(Path::new("/home/me/a.txt"), &[]));
 }

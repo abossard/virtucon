@@ -1,22 +1,24 @@
 //! Menu bar item, note box and alerts. Main thread only.
 
-use crate::perms;
-use crate::worker::{now_ms, Msg};
+use crate::worker::{self, now_ms, Folder, Msg};
+use crate::{perms, tap};
 use dispatch2::DispatchQueue;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSBackingStoreType, NSFont, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSBackingStoreType, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSMenu, NSMenuDelegate, NSMenuItem,
     NSPanel, NSStatusBar, NSStatusItem, NSTextDelegate, NSTextView, NSTextViewDelegate, NSVariableStatusItemLength,
     NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{ns_string, NSObject, NSObjectProtocol, NSString, NSURL};
-use pointback_core::config::{Config, Hotkeys};
+use pointback_core::config::Config;
 use pointback_core::platform::{Command, Input};
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
@@ -24,7 +26,7 @@ const EXAMPLE_CONFIG: &str = include_str!("../../../config.example.toml");
 
 struct Ivars {
     tx: Sender<Msg>,
-    sessions_dir: std::path::PathBuf,
+    config_path: PathBuf,
     note_opened: Cell<u64>,
 }
 
@@ -39,6 +41,16 @@ define_class!(
     impl Controller {
         #[unsafe(method(toggleSession:))]
         fn toggle_session(&self, _sender: Option<&AnyObject>) {
+            // Only the menu can ask for a session without the event tap (the
+            // hotkeys need it), and no mark, click or key would be recorded.
+            // Stopping is always possible.
+            if !tap::RECORDING.load(Ordering::Relaxed) {
+                tap::ensure();
+                if !tap::INSTALLED.load(Ordering::Relaxed) {
+                    permissions_alert(self.mtm());
+                    return;
+                }
+            }
             self.command(Command::ToggleSession);
         }
 
@@ -62,24 +74,37 @@ define_class!(
             self.command(Command::Snapshot);
         }
 
+        #[unsafe(method(toggleVoice:))]
+        fn toggle_voice(&self, _sender: Option<&AnyObject>) {
+            self.command(Command::ToggleVoice);
+        }
+
+        #[unsafe(method(sendLast:))]
+        fn send_last(&self, _sender: Option<&AnyObject>) {
+            self.command(Command::SendLast);
+        }
+
+        #[unsafe(method(openLast:))]
+        fn open_last(&self, _sender: Option<&AnyObject>) {
+            let _ = self.ivars().tx.send(Msg::Open(Folder::LastSession));
+        }
+
         #[unsafe(method(openSessions:))]
         fn open_sessions(&self, _sender: Option<&AnyObject>) {
-            let dir = &self.ivars().sessions_dir;
-            let _ = std::fs::create_dir_all(dir);
-            open_path(dir);
+            let _ = self.ivars().tx.send(Msg::Open(Folder::Sessions));
         }
 
         #[unsafe(method(openConfig:))]
         fn open_config(&self, _sender: Option<&AnyObject>) {
-            let path = Config::default_path();
+            let path = &self.ivars().config_path;
             if !path.exists() {
                 if let Some(dir) = path.parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
-                let _ = std::fs::write(&path, EXAMPLE_CONFIG);
+                let _ = std::fs::write(path, EXAMPLE_CONFIG);
             }
             // `-t` opens the default text editor; .toml often has no handler.
-            if let Err(e) = std::process::Command::new("/usr/bin/open").arg("-t").arg(&path).status() {
+            if let Err(e) = std::process::Command::new("/usr/bin/open").arg("-t").arg(path).status() {
                 eprintln!("pointback: open {}: {e}", path.display());
             }
         }
@@ -98,15 +123,25 @@ define_class!(
         fn quit_app(&self, _sender: Option<&AnyObject>) {
             // The worker saves a running session and then ends the app.
             let sent = self.ivars().tx.send(Msg::Quit).is_ok();
-            let grace = Duration::from_secs(if sent { 10 } else { 0 });
-            std::thread::spawn(move || {
-                std::thread::sleep(grace);
-                std::process::exit(0);
-            });
+            exit_after(Duration::from_secs(if sent { 10 } else { 0 }));
         }
     }
 
     unsafe impl NSObjectProtocol for Controller {}
+
+    unsafe impl NSApplicationDelegate for Controller {
+        /// Logout, shutdown and other quits from outside do not come through
+        /// the menu: let the worker save the session first.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if worker::DONE.load(Ordering::Relaxed) || self.ivars().tx.send(Msg::Quit).is_err() {
+                return NSApplicationTerminateReply::TerminateNow;
+            }
+            QUIT_WAITS.set(true);
+            exit_after(Duration::from_secs(10));
+            NSApplicationTerminateReply::TerminateLater
+        }
+    }
 
     unsafe impl NSMenuDelegate for Controller {
         #[unsafe(method(menuWillOpen:))]
@@ -148,6 +183,24 @@ impl Controller {
     }
 }
 
+/// A worker that hangs must not keep the app open.
+fn exit_after(grace: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(grace);
+        std::process::exit(0);
+    });
+}
+
+/// The worker is done: end the app.
+pub fn end_app(mtm: MainThreadMarker) {
+    let app = NSApplication::sharedApplication(mtm);
+    if QUIT_WAITS.replace(false) {
+        app.replyToApplicationShouldTerminate(true);
+    } else {
+        app.terminate(None);
+    }
+}
+
 struct Note {
     panel: Retained<NSPanel>,
     text: Retained<NSTextView>,
@@ -158,12 +211,14 @@ struct Menu {
     status: Retained<NSStatusItem>,
     toggle: Retained<NSMenuItem>,
     in_session: Vec<Retained<NSMenuItem>>,
-    /// The start and stop hotkey, shown in the menu.
-    hotkey: String,
+    between_sessions: Vec<Retained<NSMenuItem>>,
+    voice: Retained<NSMenuItem>,
 }
 
 thread_local! {
     static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// The system asked the app to quit and waits for the answer.
+    static QUIT_WAITS: Cell<bool> = const { Cell::new(false) };
     static MENU: RefCell<Option<Menu>> = const { RefCell::new(None) };
     static NOTE: RefCell<Option<Note>> = const { RefCell::new(None) };
 }
@@ -209,8 +264,8 @@ fn item(
     }
 }
 
-pub fn install(mtm: MainThreadMarker, tx: Sender<Msg>, sessions_dir: std::path::PathBuf, hotkeys: &Hotkeys) {
-    let ivars = Ivars { tx, sessions_dir, note_opened: Cell::new(0) };
+pub fn install(mtm: MainThreadMarker, tx: Sender<Msg>, config_path: PathBuf, config: &Config) {
+    let ivars = Ivars { tx, config_path, note_opened: Cell::new(0) };
     let this = Controller::alloc(mtm).set_ivars(ivars);
     // SAFETY: NSObject's designated initializer.
     let controller: Retained<Controller> = unsafe { msg_send![super(this), init] };
@@ -234,14 +289,19 @@ pub fn install(mtm: MainThreadMarker, tx: Sender<Msg>, sessions_dir: std::path::
         add("Snapshot", sel!(takeSnapshot:)),
     ];
     line();
+    let voice = add("Listen to my voice", sel!(toggleVoice:));
+    line();
+    let between_sessions = vec![add("Open last session", sel!(openLast:)), add("Send last session", sel!(sendLast:))];
     add("Open sessions folder", sel!(openSessions:));
-    add("Open config file", sel!(openConfig:));
+    add("Open config", sel!(openConfig:));
     add("Permissions help…", sel!(showPermissions:));
     line();
     add("Quit Pointback", sel!(quitApp:));
     status.setMenu(Some(&menu));
-    MENU.set(Some(Menu { controller, status, toggle, in_session, hotkey: hotkeys.toggle.clone() }));
-    set_recording(mtm, false);
+    let app = NSApplication::sharedApplication(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    MENU.set(Some(Menu { controller, status, toggle, in_session, between_sessions, voice }));
+    show_state(mtm, false, config.voice.enabled, &config.hotkeys.toggle);
     edit_menu(mtm);
 }
 
@@ -266,15 +326,18 @@ fn edit_menu(mtm: MainThreadMarker) {
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&main));
 }
 
-pub fn set_recording(mtm: MainThreadMarker, recording: bool) {
+/// `hotkey` starts and stops a session and is shown in the menu.
+pub fn show_state(mtm: MainThreadMarker, recording: bool, voice: bool, hotkey: &str) {
     MENU.with_borrow(|menu| {
         let Some(menu) = menu else { return };
         if let Some(button) = menu.status.button(mtm) {
             button.setTitle(if recording { ns_string!("● REC") } else { ns_string!("◎") });
         }
         let title = if recording { "Stop and send" } else { "Start session" };
-        menu.toggle.setTitle(&NSString::from_str(&format!("{title}  ({})", menu.hotkey)));
+        menu.toggle.setTitle(&NSString::from_str(&format!("{title}  ({hotkey})")));
         menu.in_session.iter().for_each(|i| i.setEnabled(recording));
+        menu.between_sessions.iter().for_each(|i| i.setEnabled(!recording));
+        menu.voice.setState(if voice { NSControlStateValueOn } else { NSControlStateValueOff });
     });
 }
 
@@ -318,12 +381,20 @@ fn alert(mtm: MainThreadMarker, title: &str, text: &str, buttons: &[&str]) -> is
 
 fn permissions_alert(mtm: MainThreadMarker) {
     let have = perms::check();
-    let missing = have.list().into_iter().find(|p| !p.0);
-    let Some((.., pane)) = missing else {
-        alert(mtm, "Permissions", &have.explain(), &["OK"]);
+    let mut text = have.explain();
+    let mut pane = have.list().into_iter().find(|p| !p.0).map(|p| p.3);
+    if !tap::INSTALLED.load(Ordering::Relaxed) {
+        text.push_str(
+            "\n\nPointback cannot watch the mouse and keyboard, so no session can start. If Accessibility \
+             already shows as allowed, remove Pointback from that list and add it again.",
+        );
+        pane = pane.or(Some("Privacy_Accessibility"));
+    }
+    let Some(pane) = pane else {
+        alert(mtm, "Permissions", &text, &["OK"]);
         return;
     };
-    if alert(mtm, "Pointback needs permission", &have.explain(), &["Open System Settings", "Later"]) == 0 {
+    if alert(mtm, "Pointback needs permission", &text, &["Open System Settings", "Later"]) == 0 {
         let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
         if let Some(url) = NSURL::URLWithString(&NSString::from_str(&url)) {
             NSWorkspace::sharedWorkspace().openURL(&url);
@@ -331,7 +402,7 @@ fn permissions_alert(mtm: MainThreadMarker) {
     }
 }
 
-fn open_path(path: &Path) {
+pub fn open_path(path: &Path) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
     NSWorkspace::sharedWorkspace().openURL(&url);
 }
@@ -385,6 +456,16 @@ pub fn open_note(mtm: MainThreadMarker) {
         }
         note.panel.makeKeyAndOrderFront(None);
         note.panel.makeFirstResponder(Some(&note.text));
+    });
+}
+
+/// Show the box again with text that could not be handed over.
+pub fn put_back_note(text: &str) {
+    NOTE.with_borrow(|note| {
+        if let Some(note) = note {
+            note.text.setString(&NSString::from_str(text));
+            note.panel.makeKeyAndOrderFront(None);
+        }
     });
 }
 

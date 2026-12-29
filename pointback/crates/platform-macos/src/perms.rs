@@ -14,10 +14,15 @@ pub struct Permissions {
     pub screen_recording: bool,
 }
 
+/// Whether Accessibility is granted right now.
+pub fn trusted() -> bool {
+    // SAFETY: no arguments, no preconditions.
+    unsafe { AXIsProcessTrusted() }
+}
+
 pub fn check() -> Permissions {
     Permissions {
-        // SAFETY: no arguments, no preconditions.
-        accessibility: unsafe { AXIsProcessTrusted() },
+        accessibility: trusted(),
         input_monitoring: CGPreflightListenEventAccess(),
         screen_recording: CGPreflightScreenCaptureAccess(),
     }
@@ -44,6 +49,11 @@ pub fn request(have: Permissions) {
 impl Permissions {
     pub fn all(self) -> bool {
         self.accessibility && self.input_monitoring && self.screen_recording
+    }
+
+    /// Names of what is not granted.
+    pub fn missing(self) -> Vec<&'static str> {
+        self.list().into_iter().filter(|p| !p.0).map(|p| p.1).collect()
     }
 
     /// (granted, name, what it is for, System Settings pane)

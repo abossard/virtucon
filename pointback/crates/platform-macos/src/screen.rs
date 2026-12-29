@@ -77,7 +77,7 @@ pub fn window_at(p: Point, own_pid: i32) -> Option<Win> {
         .find(|w| matches!(w.layer, 0 | 3 | 8 | 101) && w.pid != own_pid && w.alpha > 0.0 && w.bounds.contains(p))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
     pub id: u32,
     pub bounds: Rect,

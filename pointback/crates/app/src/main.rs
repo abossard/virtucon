@@ -1,4 +1,5 @@
 use pointback_core::config::Config;
+use pointback_core::handoff::{Delivery, LaunchPlan};
 use pointback_core::{bundle, fake, handoff};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -97,30 +98,59 @@ fn list(config: &Config) -> Result<(), String> {
 
 fn send(config: &Config, dir: &Path) -> Result<(), String> {
     let session = bundle::load(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    for delivery in handoff::prepare(config, &session, dir)? {
+    let deliveries = handoff::prepare(config, &session, dir)?;
+    for delivery in deliveries.iter().filter(|d| d.error.is_none()) {
         println!("{}: {}", delivery.agent, delivery.handoff_file.display());
-        deliver(&delivery)?;
     }
+    let failed = hand_over(&deliveries, copy, launch);
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+/// One clipboard text with all prompts, then every program. A failure stops
+/// nothing else; all failures are returned.
+fn hand_over(
+    deliveries: &[Delivery],
+    copy: impl FnOnce(&str) -> Result<(), String>,
+    mut launch: impl FnMut(&LaunchPlan) -> Result<(), String>,
+) -> Vec<String> {
+    let mut failed: Vec<String> = deliveries.iter().filter_map(|d| d.error.clone()).collect();
+    let prompts: Vec<&str> = deliveries.iter().filter_map(|d| d.clipboard.as_deref()).collect();
+    if !prompts.is_empty() {
+        failed.extend(copy(&prompts.join("\n\n")).err());
+    }
+    for delivery in deliveries {
+        if let Some(plan) = &delivery.plan {
+            failed.extend(launch(plan).err().map(|e| format!("{}: could not start: {e}", delivery.agent)));
+        }
+    }
+    failed
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn copy(text: &str) -> Result<(), String> {
+    platform::set_clipboard(text)?;
+    println!("prompt copied to the clipboard");
     Ok(())
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn deliver(delivery: &handoff::Delivery) -> Result<(), String> {
-    if let Some(text) = &delivery.clipboard {
-        platform::set_clipboard(text)?;
-        println!("  prompt copied to the clipboard");
-    }
-    match &delivery.plan {
-        Some(plan) => platform::launch(plan),
-        None => Ok(()),
-    }
+fn launch(plan: &LaunchPlan) -> Result<(), String> {
+    platform::launch(plan)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn deliver(delivery: &handoff::Delivery) -> Result<(), String> {
-    if let Some(plan) = &delivery.plan {
-        println!("  run: {}", handoff::posix_script(plan));
-    }
+fn copy(text: &str) -> Result<(), String> {
+    println!("paste into your agent:\n{text}");
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn launch(plan: &LaunchPlan) -> Result<(), String> {
+    println!("run: {}", handoff::posix_script(plan));
     Ok(())
 }
 
@@ -146,8 +176,55 @@ fn selftest(_dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn example_config_is_valid() {
-        pointback_core::config::Config::parse(super::EXAMPLE_CONFIG).unwrap();
+        Config::parse(EXAMPLE_CONFIG).unwrap();
+    }
+
+    #[test]
+    fn every_prompt_is_copied_and_a_failure_stops_nothing() {
+        let delivery = |agent: &str, clipboard: Option<&str>, program: Option<&str>, error: Option<&str>| Delivery {
+            agent: agent.into(),
+            marks: Vec::new(),
+            handoff_file: PathBuf::new(),
+            plan: program.map(|p| LaunchPlan {
+                agent: agent.into(),
+                program: p.into(),
+                args: Vec::new(),
+                cwd: PathBuf::new(),
+                terminal: true,
+                reply_file: None,
+            }),
+            clipboard: clipboard.map(String::from),
+            error: error.map(String::from),
+        };
+        let deliveries = [
+            delivery("a", Some("read a"), None, None),
+            delivery("b", None, Some("broken"), None),
+            delivery("c", None, None, Some("agent 'c': no project folder is configured")),
+            delivery("d", Some("read d"), None, None),
+            delivery("e", None, Some("fine"), None),
+        ];
+        let (mut copied, mut started) = (Vec::new(), Vec::new());
+        let failed = hand_over(
+            &deliveries,
+            |text| {
+                copied.push(text.to_string());
+                Ok(())
+            },
+            |plan| {
+                started.push(plan.program.clone());
+                if plan.program == "broken" {
+                    Err("not found".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(copied, ["read a\n\nread d"]);
+        assert_eq!(started, ["broken", "fine"]);
+        assert_eq!(failed, ["agent 'c': no project folder is configured", "b: could not start: not found"]);
     }
 }

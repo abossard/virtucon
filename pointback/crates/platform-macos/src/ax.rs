@@ -2,6 +2,7 @@
 //! messaging timeout, and every tree walk has a node and time budget. The value
 //! of a password field is never requested.
 
+use crate::helpers::Searched;
 use crate::screen::{self, Win};
 use crate::text::{file_url_path, role, truncate, whole_words};
 use objc2_application_services::{AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType};
@@ -51,8 +52,8 @@ pub struct Ax {
     own_pid: i32,
     /// Applications already prepared; true where AXEnhancedUserInterface was turned on.
     apps: HashMap<i32, bool>,
-    /// When a window was last searched for a web area, and what was found.
-    web_areas: HashMap<u32, (Instant, Option<Node>)>,
+    /// The web area of each window that was looked at.
+    web_areas: HashMap<u32, Searched<Node>>,
 }
 
 impl Ax {
@@ -70,16 +71,21 @@ impl Ax {
         unsafe { app.set_messaging_timeout(TIMEOUT_S) };
         // Chromium and Electron build their tree only when asked to.
         if let std::collections::hash_map::Entry::Vacant(slot) = self.apps.entry(pid) {
-            set_bool(&app, "AXManualAccessibility", true);
-            let chromium = string(&app, "AXTitle").is_some_and(|t| CHROMIUM.contains(&t.as_str()));
-            let turn_on = chromium && bool_attr(&app, "AXEnhancedUserInterface") != Some(true);
-            slot.insert(turn_on && set_bool(&app, "AXEnhancedUserInterface", true));
+            // Without trust, or while the app is busy, it was not asked: try
+            // again next time. Other errors only mean it has no such switch.
+            let asked = set(&app, "AXManualAccessibility", true);
+            if !matches!(asked, AXError::APIDisabled | AXError::CannotComplete) {
+                let chromium = string(&app, "AXTitle").is_some_and(|t| CHROMIUM.contains(&t.as_str()));
+                let turn_on = chromium && bool_attr(&app, "AXEnhancedUserInterface") != Some(true);
+                slot.insert(turn_on && set_bool(&app, "AXEnhancedUserInterface", true));
+            }
         }
         app
     }
 
-    /// The window's AX element, title, document path and web address.
-    pub fn window_details(&mut self, win: &Win) -> (Option<String>, Option<String>, Option<String>) {
+    /// The window's title, document path and web address. With `or_focused`,
+    /// the application's focused window stands in when none has `win`'s frame.
+    pub fn window_details(&mut self, win: &Win, or_focused: bool) -> (Option<String>, Option<String>, Option<String>) {
         let app = self.app(win.pid);
         let close = |w: &AXUIElement| {
             let f = frame(w);
@@ -88,19 +94,16 @@ impl Ax {
         let focused = node(&app, "AXFocusedWindow");
         let window = match focused {
             Some(w) if close(&w) => Some(w),
-            other => children(&app, "AXWindows", 50).into_iter().find(|w| close(w)).or(other),
+            other => children(&app, "AXWindows", 50).into_iter().find(|w| close(w)).or(other.filter(|_| or_focused)),
         };
         let Some(window) = window else { return (None, None, None) };
         let title = string(&window, "AXTitle");
         let mut document = string(&window, "AXDocument").and_then(|u| file_url_path(&u));
-        let (searched, web) = self.web_areas.get(&win.id).map_or((None, None), |(t, w)| (Some(*t), w.as_deref()));
-        let mut url = web.and_then(url_attr);
-        // Search again now and then: pages load late and apps change views.
-        if url.is_none() && searched.is_none_or(|t: Instant| t.elapsed() >= SEARCH_AGAIN) {
-            let web = find_web_area(&window);
-            url = web.as_deref().and_then(url_attr);
-            self.web_areas.insert(win.id, (Instant::now(), web));
-        }
+        // Searched again now and then: pages load late, tabs and views change.
+        let seen = self.web_areas.entry(win.id).or_default();
+        let key = title.as_deref().unwrap_or_default();
+        let web = seen.get(key, Instant::now(), SEARCH_AGAIN, || find_web_area(&window));
+        let url = web.and_then(|w| url_attr(w));
         if document.is_none() {
             document = url.as_deref().and_then(file_url_path);
         }
@@ -279,11 +282,14 @@ fn bool_attr(of: &AXUIElement, name: &'static str) -> Option<bool> {
     attr(of, name)?.downcast::<CFBoolean>().ok().map(|b| b.as_bool())
 }
 
-fn set_bool(of: &AXUIElement, name: &'static str, value: bool) -> bool {
+fn set(of: &AXUIElement, name: &'static str, value: bool) -> AXError {
     // SAFETY: a CFBoolean is a valid value for any attribute; unsupported ones
     // just return an error.
-    let error = unsafe { of.set_attribute_value(&CFString::from_static_str(name), CFBoolean::new(value)) };
-    error == AXError::Success
+    unsafe { of.set_attribute_value(&CFString::from_static_str(name), CFBoolean::new(value)) }
+}
+
+fn set_bool(of: &AXUIElement, name: &'static str, value: bool) -> bool {
+    set(of, name, value) == AXError::Success
 }
 
 fn node(of: &AXUIElement, name: &'static str) -> Option<Node> {

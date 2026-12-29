@@ -2,7 +2,9 @@
 
 mod feedback;
 mod marks;
+mod pointing;
 mod record;
+mod route;
 #[cfg(test)]
 mod tests;
 mod writer;
@@ -20,6 +22,10 @@ const LAST_WORDS_MS: u64 = 1500;
 
 pub struct Engine {
     config: Config,
+    /// The file the config is read from again, and whether it was ever there.
+    file: Option<(PathBuf, bool)>,
+    /// The person's voice switch, which overrides the config until the app quits.
+    voice: Option<bool>,
     live: Option<Box<Recording>>,
     /// A stopped session that still waits for its last utterance.
     closing: Option<Box<Closing>>,
@@ -44,18 +50,31 @@ struct Cx<'a> {
 
 impl Engine {
     pub fn new(config: Config) -> Self {
-        Self { config, live: None, closing: None, last: None, feedback: Feedback::default(), pointer: None }
+        Self {
+            config,
+            file: None,
+            voice: None,
+            live: None,
+            closing: None,
+            last: None,
+            feedback: Feedback::default(),
+            pointer: None,
+        }
     }
 
     /// Like `new`, but `path` is read again whenever a session starts, so edits
     /// apply without a restart. A broken file stops the start and is reported.
-    pub fn with_config_file(config: Config, _path: PathBuf) -> Self {
-        Self::new(config)
+    pub fn with_config_file(config: Config, path: PathBuf) -> Self {
+        let seen = path.exists();
+        Self { file: Some((path, seen)), ..Self::new(config) }
     }
 
     /// Whether speech is being turned into remarks when a session runs.
     pub fn voice_enabled(&self) -> bool {
-        self.config.voice.enabled
+        match &self.live {
+            Some(rec) => rec.voice,
+            None => self.voice.unwrap_or(self.config.voice.enabled),
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -70,6 +89,10 @@ impl Engine {
             self.pointer = Some(*pos);
         }
         match input {
+            Input::Command(Command::ToggleVoice) => self.toggle_voice(now, platform),
+            Input::Command(Command::SendLast) => self.send_last(now, platform),
+            // Said with or without a session.
+            Input::Notice { text } => self.feedback.say(now, text),
             Input::Command(Command::ToggleSession) => match self.live.take() {
                 Some(rec) => self.stop(rec, self.config.routing.send_on_stop, now, platform),
                 None => self.start(now, platform),
@@ -140,14 +163,74 @@ impl Engine {
 
     fn start(&mut self, now: u64, platform: &mut dyn Platform) {
         self.feedback.clear();
+        if let Err(e) = self.reload(now) {
+            return self.feedback.say(now, format!("Not recording. {e}"));
+        }
         let (id, dir) = match new_folder(&self.config.sessions_dir(), now) {
             Ok(found) => found,
             Err(e) => return self.feedback.say(now, format!("Cannot start a session: {e}")),
         };
         let mut rec = Box::new(Recording::new(id, dir, now, platform.name()));
+        let voice = self.voice_enabled();
         let mut cx = Cx { config: &self.config, platform, feedback: &mut self.feedback, now };
-        rec.begin(&mut cx, self.pointer);
+        rec.begin(&mut cx, self.pointer, voice);
         self.live = Some(rec);
+    }
+
+    /// Take up edits to the config file. A broken file is an error rather than
+    /// a reason for defaults, which would forget the apps the person excluded.
+    fn reload(&mut self, now: u64) -> Result<(), String> {
+        let Some((path, seen)) = &mut self.file else { return Ok(()) };
+        if matches!(path.try_exists(), Ok(false)) {
+            if *seen {
+                self.feedback.say(now, "The config file is gone: keeping the settings read before".into());
+            }
+            return Ok(());
+        }
+        self.config = Config::load(path).map_err(|e| broken_config(path, &e))?;
+        *seen = true;
+        Ok(())
+    }
+
+    fn toggle_voice(&mut self, now: u64, platform: &mut dyn Platform) {
+        let on = !self.voice_enabled();
+        self.voice = Some(on);
+        match &mut self.live {
+            Some(rec) => {
+                let mut cx = Cx { config: &self.config, platform, feedback: &mut self.feedback, now };
+                rec.set_voice(&mut cx, on);
+            }
+            None => {
+                let line = if on { "Voice on: the next session listens" } else { "Voice off" };
+                self.feedback.say(now, line.into());
+            }
+        }
+    }
+
+    /// Hand off the newest finished session, also one from before a restart.
+    fn send_last(&mut self, now: u64, platform: &mut dyn Platform) {
+        if let Some(closing) = &mut self.closing {
+            closing.send = true;
+            return self.feedback.say(now, "Sending once your last words are in".into());
+        }
+        if let Err(e) = self.reload(now) {
+            return self.feedback.say(now, format!("Not sent. {e}"));
+        }
+        let recording = self.live.as_ref().map(|r| r.dir.as_path());
+        let Some(dir) = self.last.clone().or_else(|| newest_session(&self.config.sessions_dir(), recording))
+        else {
+            return self.feedback.say(now, "No finished session to send".into());
+        };
+        match bundle::load(&dir) {
+            Ok(session) if session.marks.is_empty() && session.remarks.is_empty() => {
+                self.feedback.say(now, format!("Nothing to send in {}: no marks and no remarks", session.id));
+            }
+            Ok(session) => {
+                self.feedback.say(now, format!("Sending {}", session.id));
+                self.hand_off(&session, &dir, now, platform);
+            }
+            Err(e) => self.feedback.say(now, format!("Could not read {}: {e}", dir.display())),
+        }
     }
 
     fn stop(&mut self, mut rec: Box<Recording>, send: bool, now: u64, platform: &mut dyn Platform) {
@@ -186,17 +269,17 @@ impl Engine {
             now,
             format!("Saved {}: {}, {}", session.id, count(marks, "mark"), count(remarks, "remark")),
         );
-        if !send {
-            self.feedback.say(now, "Not sent to any agent".into());
-        } else if marks == 0 && remarks == 0 {
+        if marks == 0 && remarks == 0 {
             self.feedback.say(now, "Nothing to send: no marks and no remarks".into());
+        } else if !send {
+            self.feedback.say(now, "Not sent. To send it, choose \"Send last session\" in the menu".into());
         } else {
-            self.hand_off(&rec, now, platform);
+            self.hand_off(&rec.session, &rec.dir, now, platform);
         }
     }
 
-    fn hand_off(&mut self, rec: &Recording, now: u64, platform: &mut dyn Platform) {
-        let deliveries = match handoff::prepare(&self.config, &rec.session, &rec.dir) {
+    fn hand_off(&mut self, session: &Session, dir: &Path, now: u64, platform: &mut dyn Platform) {
+        let deliveries = match handoff::prepare(&self.config, session, dir) {
             Ok(d) => d,
             Err(e) => return self.feedback.say(now, format!("Could not prepare the handoff: {e}")),
         };
@@ -206,6 +289,9 @@ impl Engine {
         for delivery in &deliveries {
             let name = &delivery.agent;
             let marks = count(delivery.marks.len(), "mark");
+            if let Some(error) = &delivery.error {
+                self.feedback.say(now, format!("{name}: {error}"));
+            }
             if delivery.clipboard.is_some() {
                 self.feedback.say(
                     now,
@@ -226,6 +312,37 @@ impl Engine {
             }
         }
     }
+}
+
+/// Short enough for the HUD: where the file is wrong and why. A TOML error also
+/// quotes the line, which would push the reason out of view.
+fn broken_config(path: &Path, error: &str) -> String {
+    let error = error.strip_prefix(&format!("{}: ", path.display())).unwrap_or(error);
+    let mut lines = error.lines().filter(|l| !l.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    let message = match lines.next_back() {
+        Some(last) => format!("{}: {last}", first.trim_start_matches("TOML parse error at ")),
+        None => first.to_string(),
+    };
+    let name = path.file_name().map_or_else(|| "config".into(), |n| n.to_string_lossy());
+    let hint = if message.contains("unicode") || message.contains("escape") {
+        ". Put Windows paths in 'single quotes'"
+    } else {
+        ""
+    };
+    format!("Fix {name}, {message}{hint}")
+}
+
+/// The newest session folder under `root`, going by its name.
+fn newest_session(root: &Path, except: Option<&Path>) -> Option<PathBuf> {
+    std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| dir.join("session.json").is_file() && Some(dir.as_path()) != except)
+        // "YYYY-MM-DD_HH-MM-SSZ", which sorts by time.
+        .filter(|dir| dir.file_name().is_some_and(|n| n.to_string_lossy().as_bytes().get(19) == Some(&b'Z')))
+        .max_by(|a, b| a.file_name().cmp(&b.file_name()))
 }
 
 fn count(n: usize, word: &str) -> String {

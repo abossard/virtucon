@@ -12,7 +12,7 @@ use pointback_core::geom::{Point, Rect};
 use pointback_core::model::{Element, RemarkSource, Session};
 use pointback_core::platform::{Command, Highlight, Input, Platform, Scene};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use windows::core::{s, w};
@@ -363,7 +363,8 @@ pub fn run(dir: &Path) -> Result<(), String> {
     let ui_thread = {
         let (config, queue, link) = (config.clone(), queue.clone(), link.clone());
         std::thread::spawn(move || {
-            let created = Host::new(&config, queue, link, false).and_then(|host| Ok((host, create_targets()?)));
+            let created = Host::new(&config, PathBuf::new(), queue, link, false)
+                .and_then(|host| Ok((host, create_targets()?)));
             match created {
                 Ok((host, targets)) => {
                     let _ = ready.send(Ok(targets));

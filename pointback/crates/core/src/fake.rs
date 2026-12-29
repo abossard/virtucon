@@ -8,6 +8,7 @@ use crate::model::{Element, Heading, Image, RemarkSource, Screenshot, TextContex
 use crate::platform::{Command, Input, Platform, Scene};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A line of text on screen, with what `text_in` and selections report for it.
 #[derive(Clone, Debug, Default)]
@@ -33,6 +34,12 @@ pub struct FakePlatform {
     pub screen: Rect,
     /// The foreground window.
     pub window: Option<FakeWindow>,
+    /// Other visible windows, behind it.
+    pub background: Vec<FakeWindow>,
+    /// Screen units per logical pixel.
+    pub scale: f64,
+    /// How long asking for elements takes, as on a large page.
+    pub walk_delay: Duration,
     pub selection: Option<TextContext>,
     pub scenes: Vec<Scene>,
     pub launches: Vec<LaunchPlan>,
@@ -53,6 +60,9 @@ impl Default for FakePlatform {
         Self {
             screen: Rect::new(0.0, 0.0, 1280.0, 800.0),
             window: None,
+            background: Vec::new(),
+            scale: 1.0,
+            walk_delay: Duration::ZERO,
             selection: None,
             scenes: Vec::new(),
             launches: Vec::new(),
@@ -74,57 +84,68 @@ impl FakePlatform {
         self.scenes.last().cloned().unwrap_or_default()
     }
 
-    fn elements(&self) -> &[Element] {
-        self.window.as_ref().map_or(&[], |w| &w.elements)
+    /// The window that shows at `p`; the front one where no other is.
+    fn under(&self, p: Point) -> Option<&FakeWindow> {
+        let mut all = self.window.iter().chain(&self.background);
+        all.find(|w| w.info.bounds.contains(p)).or(self.window.as_ref())
+    }
+
+    fn elements(&self, at: Point) -> &[Element] {
+        self.under(at).map_or(&[], |w| &w.elements)
     }
 
     fn draw(&self) -> Image {
         let (width, height) = (self.screen.w as u32, self.screen.h as u32);
         let mut image = Image { width, height, rgba: vec![0; width as usize * height as usize * 4] };
         fill(&mut image, self.screen, [58, 66, 82, 255]);
-        let Some(window) = &self.window else { return image };
-        let b = window.info.bounds;
-        fill(&mut image, b, [252, 252, 250, 255]);
-        fill(&mut image, Rect::new(b.x, b.y, b.w, 36.0), [222, 224, 230, 255]);
-        write(&mut image, &window.info.title, Point::new(b.x + 14.0, b.y + 11.0), 2, DARK);
-        for &(from, to) in &window.connectors {
-            line(&mut image, from, to, GREY);
-            let (dx, dy) = ((to.x - from.x) / from.distance(to), (to.y - from.y) / from.distance(to));
-            for side in [-1.0, 1.0] {
-                let barb = Point::new(to.x - 10.0 * dx - side * 6.0 * dy, to.y - 10.0 * dy + side * 6.0 * dx);
-                line(&mut image, to, barb, GREY);
-            }
-        }
-        for e in &window.elements {
-            let r = e.bounds;
-            let centred = |scale: u32| {
-                let w = e.name.chars().count() as f64 * 6.0 * scale as f64;
-                Point::new(r.x + (r.w - w) / 2.0, r.y + (r.h - 7.0 * scale as f64) / 2.0)
-            };
-            match e.role.as_str() {
-                "heading" => {
-                    let scale = if e.heading_level == Some(1) { 3 } else { 2 };
-                    write(&mut image, &e.name, Point::new(r.x, r.y + 4.0), scale, [20, 24, 40, 255]);
-                }
-                "text" => write(&mut image, &e.name, Point::new(r.x, r.y + 5.0), 2, DARK),
-                "link" => write(&mut image, &e.name, Point::new(r.x, r.y + 5.0), 2, [40, 90, 200, 255]),
-                "button" => {
-                    fill(&mut image, r, [126, 138, 160, 255]);
-                    write(&mut image, &e.name, centred(2), 2, [255, 255, 255, 255]);
-                }
-                "textfield" => {
-                    frame(&mut image, r, GREY);
-                    write(&mut image, &e.name, Point::new(r.x + 10.0, r.y + 11.0), 2, GREY);
-                }
-                "shape" => {
-                    fill(&mut image, r, [222, 235, 252, 255]);
-                    frame(&mut image, r, [60, 100, 170, 255]);
-                    write(&mut image, &e.name, centred(2), 2, DARK);
-                }
-                _ => {}
-            }
+        for window in self.background.iter().rev().chain(&self.window) {
+            paint(&mut image, window);
         }
         image
+    }
+}
+
+fn paint(image: &mut Image, window: &FakeWindow) {
+    let b = window.info.bounds;
+    fill(image, b, [252, 252, 250, 255]);
+    fill(image, Rect::new(b.x, b.y, b.w, 36.0), [222, 224, 230, 255]);
+    write(image, &window.info.title, Point::new(b.x + 14.0, b.y + 11.0), 2, DARK);
+    for &(from, to) in &window.connectors {
+        line(image, from, to, GREY);
+        let (dx, dy) = ((to.x - from.x) / from.distance(to), (to.y - from.y) / from.distance(to));
+        for side in [-1.0, 1.0] {
+            let barb = Point::new(to.x - 10.0 * dx - side * 6.0 * dy, to.y - 10.0 * dy + side * 6.0 * dx);
+            line(image, to, barb, GREY);
+        }
+    }
+    for e in &window.elements {
+        let r = e.bounds;
+        let centred = |scale: u32| {
+            let w = e.name.chars().count() as f64 * 6.0 * scale as f64;
+            Point::new(r.x + (r.w - w) / 2.0, r.y + (r.h - 7.0 * scale as f64) / 2.0)
+        };
+        match e.role.as_str() {
+            "heading" => {
+                let scale = if e.heading_level == Some(1) { 3 } else { 2 };
+                write(image, &e.name, Point::new(r.x, r.y + 4.0), scale, [20, 24, 40, 255]);
+            }
+            "text" => write(image, &e.name, Point::new(r.x, r.y + 5.0), 2, DARK),
+            "link" => write(image, &e.name, Point::new(r.x, r.y + 5.0), 2, [40, 90, 200, 255]),
+            "button" => {
+                fill(image, r, [126, 138, 160, 255]);
+                write(image, &e.name, centred(2), 2, [255, 255, 255, 255]);
+            }
+            "textfield" => {
+                frame(image, r, GREY);
+                write(image, &e.name, Point::new(r.x + 10.0, r.y + 11.0), 2, GREY);
+            }
+            "shape" => {
+                fill(image, r, [222, 235, 252, 255]);
+                frame(image, r, [60, 100, 170, 255]);
+                write(image, &e.name, centred(2), 2, DARK);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -137,6 +158,14 @@ impl Platform for FakePlatform {
         self.window.as_ref().map(|w| w.info.clone())
     }
 
+    fn window_at(&mut self, p: Point) -> Option<WindowInfo> {
+        self.under(p).map(|w| w.info.clone())
+    }
+
+    fn ui_scale(&mut self, _p: Point) -> f64 {
+        self.scale
+    }
+
     fn capture(&mut self, _around: Point) -> Result<Screenshot, String> {
         if let Some(e) = &self.capture_error {
             return Err(e.clone());
@@ -147,21 +176,23 @@ impl Platform for FakePlatform {
 
     fn element_at(&mut self, p: Point) -> Option<Element> {
         self.queries += 1;
-        let at = self.elements().iter().filter(|e| e.bounds.contains(p));
+        let at = self.elements(p).iter().filter(|e| e.bounds.contains(p));
         at.min_by(|a, b| a.bounds.area().total_cmp(&b.bounds.area())).cloned()
     }
 
     fn elements_in(&mut self, area: Rect) -> Vec<Element> {
         self.queries += 1;
+        std::thread::sleep(self.walk_delay);
         let area = area.expand(0.5);
-        self.elements().iter().filter(|e| e.bounds.intersection(&area).is_some()).cloned().collect()
+        let shown = self.elements(area.center()).iter();
+        shown.filter(|e| e.bounds.intersection(&area).is_some()).cloned().collect()
     }
 
     fn text_in(&mut self, area: Rect) -> Option<TextContext> {
         self.queries += 1;
         let covered: Vec<&FakeText> = self
-            .window
-            .iter()
+            .under(area.center())
+            .into_iter()
             .flat_map(|w| &w.texts)
             .filter(|t| {
                 let c = t.rect.center();
@@ -517,6 +548,8 @@ pub fn demo(dir: &Path) -> Result<PathBuf, String> {
     let text = |p: &Path| p.to_str().map(String::from).ok_or_else(|| format!("{}: not UTF-8", p.display()));
     config.output.dir = text(&dir)?;
     config.sources.roots = vec![text(&sources)?];
+    // The script speaks; with voice on, remarks also record what was pointed at.
+    config.voice.enabled = true;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

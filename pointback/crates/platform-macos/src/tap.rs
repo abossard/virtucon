@@ -2,8 +2,8 @@
 
 use crate::input::{Context, Mods, Raw, Translator};
 use crate::overlay::appkit_rect;
-use crate::ui;
 use crate::worker::{now_ms, Msg};
+use crate::{perms, ui};
 use objc2::rc::autoreleasepool;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags};
@@ -14,7 +14,8 @@ use objc2_core_graphics::{
 };
 use pointback_core::config::Config;
 use pointback_core::geom::{Point, Rect};
-use std::cell::{OnceCell, RefCell};
+use pointback_core::platform::Input;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,10 +33,25 @@ struct State {
 
 thread_local! {
     static SETUP: RefCell<Option<(Config, Sender<Msg>)>> = const { RefCell::new(None) };
+    /// The state of the newest tap.
+    static TAP: Cell<Option<&'static State>> = const { Cell::new(None) };
 }
 
 pub fn configure(config: Config, tx: Sender<Msg>) {
     SETUP.set(Some((config, tx)));
+}
+
+/// Use the hotkeys and the mark modifier of `config`, which a session start has
+/// read again. Main thread only, like `ensure`.
+pub fn reconfigure(config: Config) {
+    if let Some(Ok(mut translator)) = TAP.get().map(|state| state.translator.try_borrow_mut()) {
+        translator.configure(&config);
+    }
+    SETUP.with_borrow_mut(|setup| {
+        if let Some((old, _)) = setup {
+            *old = config;
+        }
+    });
 }
 
 /// Install the tap if it is not there yet. Fails without Accessibility
@@ -52,9 +68,11 @@ pub fn ensure() {
             port: OnceCell::new(),
         }));
         match create(state.cast()) {
-            // SAFETY: `state` lives as long as the tap, which is never removed.
             Some(port) => {
-                let _ = unsafe { &*state }.port.set(port);
+                // SAFETY: the state is never freed once a tap holds it.
+                let state: &'static State = unsafe { &*state };
+                let _ = state.port.set(port);
+                TAP.set(Some(state));
                 INSTALLED.store(true, Ordering::Relaxed);
             }
             // SAFETY: no tap holds the pointer.
@@ -144,7 +162,7 @@ unsafe extern "C-unwind" fn callback(
 }
 
 impl State {
-    fn send(&self, input: Option<pointback_core::platform::Input>) {
+    fn send(&self, input: Option<Input>) {
         if let Some(input) = input {
             let _ = self.tx.send(Msg::Input { at: now_ms(), input });
         }
@@ -153,12 +171,22 @@ impl State {
     fn handle(&self, kind: CGEventType, event: &CGEvent) -> bool {
         let Ok(mut translator) = self.translator.try_borrow_mut() else { return false };
         if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+            // An active tap whose permission was taken away can freeze all input,
+            // so it goes; `ensure` makes a new one once it is granted again.
+            let trusted = perms::trusted();
             if let Some(port) = self.port.get() {
-                CGEvent::tap_enable(port, true);
+                if trusted {
+                    CGEvent::tap_enable(port, true);
+                } else {
+                    port.invalidate();
+                    INSTALLED.store(false, Ordering::Relaxed);
+                    let text = "Accessibility was taken away: marks, clicks and keys are not recorded";
+                    self.send(Some(Input::Notice { text: text.into() }));
+                }
             }
             // The release of a swallowed drag may have gone past meanwhile.
             let pressed = CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left);
-            self.send(translator.resync(pressed));
+            self.send(translator.resync(trusted && pressed));
             return false;
         }
         let Some(mtm) = MainThreadMarker::new() else { return false };

@@ -96,6 +96,34 @@ pub fn expand(path: &Path) -> PathBuf {
     path.to_str().map_or_else(|| path.to_path_buf(), expand_home)
 }
 
+/// A share or device path. Merely asking whether it exists contacts its server,
+/// which on Windows may hand over the person's credentials and can stall for
+/// long, so only a share that is a configured root may be asked about.
+pub fn remote(path: &Path, roots: &[PathBuf]) -> bool {
+    let plain = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    let path = plain(path);
+    path.starts_with("//")
+        && (path.split('/').any(|part| part == "..")
+            || !roots.iter().any(|root| {
+                let root = plain(&expand(root));
+                let root = root.trim_end_matches('/');
+                root.starts_with("//") && path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+            }))
+}
+
+/// Whether a path that an application or a window title reports may pass for
+/// the person's document without being under a root. A web page chooses its own
+/// title, so keys, settings and other hidden or unknown files must not.
+pub fn plausible(path: &Path) -> bool {
+    const UNREAD: &[&str] = &[
+        "doc", "docx", "odt", "rtf", "pages", "pdf", "ppt", "pptx", "odp", "key", "xls", "xlsx", "ods", "numbers",
+        "png", "jpg", "jpeg", "gif", "webp", "psd", "ai", "fig", "sketch", "indd", "afdesign",
+    ];
+    let hidden = path.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+    let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    !hidden && !remote(path, &[]) && (format_of(path).is_some() || UNREAD.contains(&extension.as_str()))
+}
+
 /// Is `path`, with all links resolved, inside one of the roots and not hidden?
 pub fn inside(path: &Path, roots: &[PathBuf]) -> bool {
     let Ok(real) = path.canonicalize() else { return false };
@@ -164,7 +192,7 @@ fn native(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

@@ -365,7 +365,7 @@ impl Uia {
 }
 
 /// A document's value is an address, a path, or its whole text; keep only the
-/// first two.
+/// first two. Whether the file exists is for the caller to ask.
 fn read_location(value: &str) -> (Option<String>, Option<String>) {
     let v = value.trim();
     if v.len() > 4096 || v.contains(['\r', '\n']) {
@@ -373,7 +373,7 @@ fn read_location(value: &str) -> (Option<String>, Option<String>) {
     }
     let bytes = v.as_bytes();
     if bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":\\" {
-        return (std::path::Path::new(v).is_file().then(|| v.to_string()), None);
+        return (Some(v.to_string()), None);
     }
     let scheme = v.split_once("://").map(|(s, _)| s);
     if !scheme.is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)))

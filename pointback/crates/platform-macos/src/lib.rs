@@ -1,10 +1,11 @@
 //! The macOS backend. Event handling, speech segmentation, agent start and
-//! text helpers make no OS calls and are built and tested everywhere.
+//! the small helpers make no OS calls and are built and tested everywhere.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 #[cfg(unix)]
 mod agent;
+mod helpers;
 mod input;
 mod text;
 mod utterance;
@@ -43,10 +44,12 @@ mod app {
     use pointback_core::config::{home_dir, Config};
     use pointback_core::handoff::LaunchPlan;
     use std::io::IsTerminal;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
 
-    /// Run the tray or menu bar app until the person quits.
-    pub fn run(config: Config) -> Result<(), String> {
+    /// Run the tray or menu bar app until the person quits. `config_path` is the
+    /// file `config` came from.
+    pub fn run(config: Config, config_path: PathBuf) -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or("the app must run on the main thread")?;
         // An app started from the Finder lacks the folders of agent programs.
         // Set this before any thread exists.
@@ -57,18 +60,25 @@ mod app {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let (tx, rx) = std::sync::mpsc::channel();
-        ui::install(mtm, tx.clone(), config.sessions_dir(), &config.hotkeys);
+        ui::install(mtm, tx.clone(), config_path.clone(), &config);
 
         let have = perms::check();
         perms::request(have);
-        if !have.all() {
-            ui::show_permissions_soon();
-        }
         tap::configure(config.clone(), tx.clone());
         tap::ensure();
+        if !have.all() || !tap::INSTALLED.load(Ordering::Relaxed) {
+            ui::show_permissions_soon();
+        }
+        // The app started with the defaults then; say so now, not only when a
+        // session is started.
+        if let Err(e) = Config::load(&config_path) {
+            ui::show_problem(format!(
+                "The config file has an error, so no session can start until it is fixed.\n\n{e}"
+            ));
+        }
         std::thread::Builder::new()
             .name("pointback-worker".into())
-            .spawn(move || worker::run(config, rx, tx))
+            .spawn(move || worker::run(config, config_path, rx, tx))
             .map_err(|e| format!("could not start the worker: {e}"))?;
         app.run();
         Ok(())

@@ -1,13 +1,15 @@
 //! Making marks: what a gesture or selection touched, and what to say about it.
 
 use super::record::{Drawing, Recording};
+use super::route::{excluded, source_roots};
 use super::Cx;
-use crate::config::expand_home;
 use crate::geom::{Point, Rect};
-use crate::model::{Element, EventKind, Gesture, Mark, Millis, Reaction, Remark, SourceRef, TextContext};
+use crate::model::{
+    Element, EventKind, Gesture, Mark, Millis, Reaction, Remark, SourceRef, TextContext, WindowInfo,
+};
 use crate::platform::Highlight;
 use crate::{context, gesture, select};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A mark this close to an utterance counts as made during it.
 const DURING_MS: Millis = 2000;
@@ -23,6 +25,12 @@ const MAX_HIGHLIGHTS: usize = 5;
 
 /// What a gesture touched.
 struct Touched {
+    /// The gesture, settled by what it runs through.
+    gesture: Gesture,
+    /// The area the gesture is about.
+    area: Rect,
+    /// The window under it, which need not be the front one.
+    window: Option<WindowInfo>,
     elements: Vec<Element>,
     from: Option<Element>,
     to: Option<Element>,
@@ -36,24 +44,73 @@ pub(super) fn sanitise(mut e: Element) -> Element {
     e
 }
 
-fn touched(cx: &mut Cx, gesture: Gesture, strokes: &[Vec<Point>]) -> (Rect, Touched) {
-    let area = select::query_area(gesture, strokes);
-    let candidates = cx.platform.elements_in(area);
-    let mut s = select::select(gesture, strokes, &candidates);
+/// Screen units per logical pixel. The size limits of gestures are meant in
+/// logical pixels; what is recorded stays in screen units.
+pub(super) fn ui_scale(cx: &mut Cx, at: Point) -> f64 {
+    let scale = cx.platform.ui_scale(at);
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+pub(super) fn scaled(p: Point, by: f64) -> Point {
+    Point::new(p.x * by, p.y * by)
+}
+
+fn scaled_rect(r: Rect, by: f64) -> Rect {
+    Rect::new(r.x * by, r.y * by, r.w * by, r.h * by)
+}
+
+fn scaled_strokes(strokes: &[Vec<Point>], by: f64) -> Vec<Vec<Point>> {
+    strokes.iter().map(|s| s.iter().map(|&p| scaled(p, by)).collect()).collect()
+}
+
+fn centre(strokes: &[Vec<Point>]) -> Point {
+    Rect::around(strokes.iter().flatten().copied()).center()
+}
+
+/// The shape of strokes given in screen units.
+fn classify(cx: &mut Cx, strokes: &[Vec<Point>]) -> Gesture {
+    let scale = ui_scale(cx, centre(strokes));
+    gesture::classify(&scaled_strokes(strokes, 1.0 / scale))
+}
+
+/// Ask what the strokes touched. `None` when they are over a private app, which
+/// nothing is asked about.
+fn touched(cx: &mut Cx, gesture: Gesture, strokes: &[Vec<Point>]) -> Option<Touched> {
+    let scale = ui_scale(cx, centre(strokes));
+    let logical = scaled_strokes(strokes, 1.0 / scale);
+    let area_of = |g| scaled_rect(select::query_area(g, &logical), scale);
+    let area = area_of(gesture);
+    let window = cx.platform.window_at(area.center());
+    if window.as_ref().is_some_and(|w| excluded(cx.config, w)) {
+        return None;
+    }
+    let found: Vec<Element> = cx.platform.elements_in(area).into_iter().map(sanitise).collect();
+    let shrunk = |e: &Element| Element { bounds: scaled_rect(e.bounds, 1.0 / scale), ..e.clone() };
+    let seen: Vec<Element> = found.iter().map(shrunk).collect();
+    let gesture = select::refine(gesture, &logical, &seen);
+    let mut s = select::select(gesture, &logical, &seen);
     s.elements.truncate(MAX_ELEMENTS);
-    let touched = Touched {
-        elements: s.elements.into_iter().map(sanitise).collect(),
-        from: s.from.map(sanitise),
-        to: s.to.map(sanitise),
-    };
-    (area, touched)
+    // Back to the coordinates as they were reported.
+    let original = |e: Element| seen.iter().position(|x| *x == e).map_or(e, |i| found[i].clone());
+    Some(Touched {
+        gesture,
+        area: area_of(gesture),
+        window,
+        elements: s.elements.into_iter().map(original).collect(),
+        from: s.from.map(original),
+        to: s.to.map(original),
+    })
 }
 
 /// What releasing now would capture.
 pub(super) fn preview(cx: &mut Cx, stroke: &[Point]) -> Vec<Highlight> {
     let strokes = [stroke.to_vec()];
-    let gesture = gesture::classify(&strokes);
-    let (_, t) = touched(cx, gesture, &strokes);
+    let gesture = classify(cx, &strokes);
+    let Some(t) = touched(cx, gesture, &strokes) else { return Vec::new() };
     let bounds = Rect::around(stroke.iter().copied());
     highlights(bounds, &t.elements, t.from.as_ref(), t.to.as_ref(), None)
 }
@@ -102,26 +159,47 @@ fn highlights(
 }
 
 /// The mark that words said from `at` to `ended` refer to, and the timing rule.
-pub(super) fn mark_for(marks: &[Mark], at: Millis, ended: Millis) -> Option<(u32, &'static str)> {
+/// Words after a mark follow it only if `may_follow` it. A mark that was taken
+/// back before the words began is not what they are about.
+pub(super) fn mark_for(
+    marks: &[Mark],
+    at: Millis,
+    ended: Millis,
+    may_follow: impl Fn(&Mark) -> bool,
+) -> Option<(u32, &'static str)> {
+    let standing = || marks.iter().filter(move |m| m.withdrawn_at.is_none_or(|w| w > at));
     let gap = |m: &Mark| m.at.saturating_sub(ended).max(at.saturating_sub(m.ended));
-    let during = marks.iter().filter(|m| gap(m) <= DURING_MS).min_by_key(|m| (gap(m), u32::MAX - m.id));
+    let during = standing().filter(|m| gap(m) <= DURING_MS).min_by_key(|m| (gap(m), u32::MAX - m.id));
     if let Some(m) = during {
         return Some((m.id, "during"));
     }
-    let after = marks.iter().filter(|m| m.ended <= at && at - m.ended <= AFTER_MS).max_by_key(|m| m.ended);
+    let after = standing()
+        .filter(|m| m.ended <= at && at - m.ended <= AFTER_MS && may_follow(m))
+        .max_by_key(|m| m.ended);
     after.map(|m| (m.id, "after"))
 }
 
 /// Link words that were waiting for this mark. Returns how many.
-fn link_earlier(remarks: &mut [Remark], mark: &Mark) -> usize {
+///
+/// Words that announced or accompanied a mark which was then taken back move to
+/// the mark drawn in its place. Words said after that mark stay with it.
+fn link_earlier(remarks: &mut [Remark], marks: &[Mark], mark: &Mark) -> usize {
     let mut linked = 0;
-    for r in remarks.iter_mut().filter(|r| r.mark.is_none()) {
-        let rule = if mark.at <= r.ended && mark.ended >= r.at {
-            "during"
-        } else if mark.at >= r.ended && mark.at - r.ended <= BEFORE_MS {
-            "before"
-        } else {
-            continue;
+    for r in remarks.iter_mut() {
+        let rule = match r.mark {
+            None if mark.at <= r.ended && mark.ended >= r.at => "during",
+            None if mark.at >= r.ended && mark.at - r.ended <= BEFORE_MS => "before",
+            Some(old) if r.linked_by.as_deref() != Some("after") => {
+                let replaced = marks.iter().any(|m| {
+                    m.id == old
+                        && m.withdrawn_at.is_some_and(|w| r.at < w && (w..=w + AFTER_MS).contains(&mark.at))
+                });
+                if !replaced {
+                    continue;
+                }
+                "before"
+            }
+            _ => continue,
         };
         r.mark = Some(mark.id);
         r.linked_by = Some(rule.into());
@@ -149,15 +227,16 @@ impl Recording {
         });
         if let Some(previous) = previous {
             let both = vec![previous.strokes[0].clone(), strokes[0].clone()];
-            if gesture::classify(&both) == Gesture::Cross {
+            if classify(cx, &both) == Gesture::Cross {
                 let mut mark = previous.clone();
                 mark.gesture = Gesture::Cross;
                 mark.strokes = both;
                 mark.ended = ended;
-                return self.gestured(cx, mark, true);
+                self.gestured(cx, mark, true);
+                return;
             }
         }
-        let gesture = gesture::classify(&strokes);
+        let gesture = classify(cx, &strokes);
         let mark = Mark { at: drawing.at, ended, gesture, strokes, ..Mark::default() };
         self.gestured(cx, mark, false);
     }
@@ -165,7 +244,7 @@ impl Recording {
     /// A loop drawn with the free pointer.
     pub(super) fn circled(&mut self, cx: &mut Cx, path: Vec<Point>, at: Millis) {
         let strokes = vec![path];
-        let gesture = match gesture::classify(&strokes) {
+        let gesture = match classify(cx, &strokes) {
             Gesture::Rectangle => Gesture::Rectangle,
             _ => Gesture::Circle,
         };
@@ -173,25 +252,34 @@ impl Recording {
         self.gestured(cx, mark, false);
     }
 
-    /// Ask what the strokes of `mark` touched, then keep it.
-    fn gestured(&mut self, cx: &mut Cx, mut mark: Mark, replaces_last: bool) {
-        let (area, t) = touched(cx, mark.gesture, &mark.strokes);
+    /// Ask what the strokes of `mark` touched, then keep it. False over a
+    /// private app.
+    fn gestured(&mut self, cx: &mut Cx, mut mark: Mark, replaces_last: bool) -> bool {
+        let Some(t) = touched(cx, mark.gesture, &mark.strokes) else {
+            cx.feedback.say(cx.now, "Private app: not marked".into());
+            return false;
+        };
+        mark.gesture = t.gesture;
+        mark.window = t.window;
         mark.bounds = Rect::around(mark.strokes.iter().flatten().copied());
         let secure = t.elements.iter().any(|e| e.secure);
         mark.text = match mark.gesture {
             // An arrow is about its ends, not about the text it passes.
             Gesture::Arrow => None,
             _ if secure => None,
-            _ => cx.platform.text_in(area).filter(|t| !t.text.trim().is_empty()),
+            _ => cx.platform.text_in(t.area).filter(|t| !t.text.trim().is_empty()),
         };
         (mark.elements, mark.from, mark.to) = (t.elements, t.from, t.to);
         self.keep(cx, mark, replaces_last);
+        true
     }
 
     /// The person selected text in the application.
     pub(super) fn selected(&mut self, cx: &mut Cx, mut text: TextContext, from: Point, to: Point) {
         let middle = Rect::around([from, to]).center();
-        let element = cx.platform.element_at(middle).map(sanitise);
+        // Something private may float over the selection.
+        let covered = cx.platform.window_at(middle).is_some_and(|w| excluded(cx.config, &w));
+        let element = if covered { None } else { cx.platform.element_at(middle).map(sanitise) };
         if element.as_ref().is_some_and(|e| e.secure) {
             return;
         }
@@ -206,6 +294,8 @@ impl Recording {
             bounds,
             elements: element.into_iter().collect(),
             text: Some(text),
+            // A selection is the focused application's.
+            window: self.window.clone(),
             ..Mark::default()
         };
         self.keep(cx, mark, false);
@@ -216,14 +306,13 @@ impl Recording {
         if !replaces_last {
             mark.id = self.session.marks.len() as u32 + 1;
         }
-        mark.window = self.window.clone();
-        let roots: Vec<PathBuf> = cx.config.sources.roots.iter().map(|r| expand_home(r)).collect();
+        let roots = source_roots(cx.config, mark.window.as_ref());
         let mut named: Vec<Element> = mark.from.iter().chain(&mark.to).cloned().collect();
         named.extend(mark.elements.iter().cloned());
         mark.sources = context::locate(&roots, mark.window.as_ref(), mark.text.as_ref(), &named);
         if !replaces_last {
             // A cross keeps the picture taken for its first line.
-            mark.screenshot = self.shot(cx, mark.bounds.center(), "mark").map(|s| s.0);
+            mark.screenshot = self.shot(cx, mark.bounds.center(), "mark", mark.window.clone()).map(|s| s.0);
         }
         mark.crop = mark.screenshot.map(|_| format!("crops/mark-{:02}.png", mark.id));
 
@@ -239,7 +328,7 @@ impl Recording {
             .fold(mark.bounds, |a, e| a.union(&e.bounds));
 
         let (id, shot, crop) = (mark.id, mark.screenshot, mark.crop.clone());
-        let linked = link_earlier(&mut self.session.remarks, &mark);
+        let linked = link_earlier(&mut self.session.remarks, &self.session.marks, &mark);
         let line = summary(&mark, linked);
         let boxes = highlights(mark.bounds, &mark.elements, mark.from.as_ref(), mark.to.as_ref(), Some(id));
         cx.feedback.flash(cx.now, id, mark.strokes.clone(), boxes);
@@ -288,7 +377,9 @@ impl Recording {
             }
             let strokes = vec![vec![self.anywhere()]];
             let mark = Mark { at: t, ended: t, gesture: Gesture::Point, strokes, ..Mark::default() };
-            self.gestured(cx, mark, false);
+            if !self.gestured(cx, mark, false) {
+                return;
+            }
         }
         let Some(mark) = self.session.marks.iter_mut().rev().find(|m| m.withdrawn_at.is_none()) else {
             return;

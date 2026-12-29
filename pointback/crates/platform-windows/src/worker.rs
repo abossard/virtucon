@@ -1,11 +1,13 @@
 //! The queue into the worker thread and the loop that drives the engine.
 
+use crate::hooks;
 use crate::platform::WinPlatform;
 use crate::win;
 use pointback_core::config::Config;
 use pointback_core::engine::Engine;
 use pointback_core::platform::{Command, Input, Platform};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -114,6 +116,13 @@ pub struct Link {
     pub last_target: AtomicUsize,
     /// The OS cannot exclude the overlay from captures; hide it instead.
     pub hide_to_capture: AtomicBool,
+    /// The settings as last read, for the menu.
+    pub config: Mutex<Config>,
+    /// What the engine says, for the menu.
+    pub voice: AtomicBool,
+    pub last_bundle: Mutex<Option<PathBuf>>,
+    /// Set when the worker is done: every session is written.
+    finished: (Mutex<bool>, Condvar),
 }
 
 impl Link {
@@ -138,22 +147,55 @@ impl Link {
         let raw = self.last_target.load(Ordering::SeqCst);
         (raw != 0).then_some(HWND(raw as *mut _))
     }
+
+    pub fn config(&self) -> Config {
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_config(&self, config: Config) {
+        *self.config.lock().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    fn finish(&self) {
+        *self.finished.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.finished.1.notify_all();
+    }
+
+    /// Wait until the worker is done, but no longer than `time`.
+    pub fn wait_finished(&self, time: Duration) -> bool {
+        let done = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = self.finished.1.wait_timeout_while(done, time, |done| !*done).unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+}
+
+/// Read the config file again for the parts of the backend that keep their own
+/// copy. The engine reads it itself and reports a broken file. As there, what
+/// was read last stays if the file is broken or gone.
+fn refresh(path: &std::path::Path, platform: &mut WinPlatform, link: &Link) {
+    if let Some(Ok(config)) = path.exists().then(|| Config::load(path)) {
+        platform.configure(&config);
+        hooks::configure(&config);
+        link.set_config(config);
+    }
 }
 
 /// Run the engine until `Msg::Quit`.
-pub fn run(config: Config, queue: Arc<Queue>, link: Arc<Link>) {
+pub fn run(config: Config, config_path: PathBuf, queue: Arc<Queue>, link: Arc<Link>) {
     // Tell the UI thread to leave however this thread ends.
     struct Leave(Arc<Link>);
     impl Drop for Leave {
         fn drop(&mut self) {
             self.0.recording.store(false, Ordering::SeqCst);
+            self.0.finish();
             self.0.post(WM_APP_QUIT, 0);
         }
     }
     let _leave = Leave(link.clone());
 
     let mut platform = WinPlatform::new(&config, queue.clone(), link.clone());
-    let mut engine = Engine::new(config);
+    let mut engine = Engine::with_config_file(config, config_path.clone());
+    link.voice.store(engine.voice_enabled(), Ordering::SeqCst);
     const TICK: Duration = Duration::from_millis(100);
     let mut ticked = Instant::now();
     loop {
@@ -164,7 +206,14 @@ pub fn run(config: Config, queue: Arc<Queue>, link: Arc<Link>) {
             engine.handle(now, Input::Tick, &mut platform);
         }
         match queue.pop(TICK.saturating_sub(ticked.elapsed())) {
-            Some((at, Msg::Input(input))) => engine.handle(at, input, &mut platform),
+            Some((at, Msg::Input(input))) => {
+                // When the engine reads the file again; before any picture.
+                let reads = matches!(input, Input::Command(Command::ToggleSession | Command::SendLast));
+                if reads && !engine.is_recording() {
+                    refresh(&config_path, &mut platform, &link);
+                }
+                engine.handle(at, input, &mut platform);
+            }
             Some((at, Msg::Quit)) => {
                 if engine.is_recording() {
                     engine.handle(at, Input::Command(Command::StopWithoutSending), &mut platform);
@@ -183,6 +232,12 @@ pub fn run(config: Config, queue: Arc<Queue>, link: Arc<Link>) {
                 return;
             }
             None => {}
+        }
+        link.voice.store(engine.voice_enabled(), Ordering::SeqCst);
+        if let Ok(mut last) = link.last_bundle.lock() {
+            if last.as_deref() != engine.last_bundle() {
+                *last = engine.last_bundle().map(Into::into);
+            }
         }
         let recording = engine.is_recording();
         if link.recording.swap(recording, Ordering::SeqCst) != recording {

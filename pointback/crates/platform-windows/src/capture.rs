@@ -1,7 +1,7 @@
 //! Screen capture and the 32 bit bitmaps used for it, the overlay and the icon.
 
 use crate::win;
-use pointback_core::geom::Point;
+use pointback_core::geom::{Point, Rect};
 use pointback_core::model::{Image, Screenshot};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, MonitorFromPoint, ReleaseDC,
@@ -81,4 +81,56 @@ pub fn display(around: Point) -> Result<Screenshot, String> {
         px[3] = 255;
     }
     Ok(Screenshot { image: Image { width: w as u32, height: h as u32, rgba }, bounds })
+}
+
+/// Black out what private windows show. `stack` is what is visible from the top
+/// down: each window's area and whether it is private (`win::private_stack`).
+pub fn black_out(shot: &mut Screenshot, stack: &[(Rect, bool)]) {
+    let bounds = shot.bounds;
+    if !stack.iter().any(|&(area, private)| private && area.intersection(&bounds).is_some()) {
+        return;
+    }
+    let width = shot.image.width as usize;
+    let mut hidden = vec![false; width * shot.image.height as usize];
+    // Painted from the bottom up, so that upper windows win.
+    for &(area, private) in stack.iter().rev() {
+        let Some(part) = area.intersection(&bounds) else { continue };
+        let (x, y) = ((part.x - bounds.x) as usize, (part.y - bounds.y) as usize);
+        for row in y..y + part.h as usize {
+            hidden[row * width + x..][..part.w as usize].fill(private);
+        }
+    }
+    for (pixel, _) in shot.image.rgba.as_chunks_mut::<4>().0.iter_mut().zip(hidden).filter(|(_, h)| *h) {
+        *pixel = [0, 0, 0, 255];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_windows_are_black_where_they_show() {
+        // A display left of and above the main one, all white.
+        let bounds = Rect::new(-10.0, -10.0, 10.0, 10.0);
+        let mut shot = Screenshot { image: Image { width: 10, height: 10, rgba: vec![255; 400] }, bounds };
+        let above = (Rect::new(-10.0, -10.0, 4.0, 10.0), false);
+        let manager = (Rect::new(-8.0, -12.0, 6.0, 8.0), true);
+        let below = (Rect::new(-20.0, -20.0, 40.0, 40.0), false);
+        black_out(&mut shot, &[above, manager, below]);
+        let black = |x: usize, y: usize| shot.image.rgba[(y * 10 + x) * 4] == 0;
+        for y in 0..10 {
+            for x in 0..10 {
+                assert_eq!(black(x, y), (4..8).contains(&x) && y < 6, "{x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_windows_stay() {
+        let bounds = Rect::new(0.0, 0.0, 4.0, 4.0);
+        let mut shot = Screenshot { image: Image { width: 4, height: 4, rgba: vec![255; 64] }, bounds };
+        black_out(&mut shot, &[(bounds, false), (bounds, true)]);
+        assert!(shot.image.rgba.iter().all(|&v| v == 255), "the private window is fully covered");
+    }
 }

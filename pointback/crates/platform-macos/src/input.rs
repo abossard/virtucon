@@ -81,6 +81,17 @@ impl Verdict {
     }
 }
 
+/// What recording will be once the engine has handled `input`, if that changes
+/// it. A start takes seconds and a stop can too, and drags made meanwhile
+/// belong to what the person just asked for.
+pub fn will_record(input: &Input, recording: bool) -> Option<bool> {
+    match input {
+        Input::Command(Command::ToggleSession) => Some(!recording),
+        Input::Command(Command::StopWithoutSending) => recording.then_some(false),
+        _ => None,
+    }
+}
+
 pub struct Translator {
     hotkeys: Vec<(Chord, Command)>,
     mark: Chord,
@@ -95,6 +106,20 @@ pub struct Translator {
 
 impl Translator {
     pub fn new(config: &Config) -> Self {
+        let mut translator = Self {
+            hotkeys: Vec::new(),
+            mark: Chord::default(),
+            marking: None,
+            down: [false; 3],
+            eaten_keys: HashSet::new(),
+            last_move: 0,
+        };
+        translator.configure(config);
+        translator
+    }
+
+    /// Take over the hotkeys and the mark modifier, keeping what is held down.
+    pub fn configure(&mut self, config: &Config) {
         let h = &config.hotkeys;
         let hotkeys = [
             (&h.toggle, Command::ToggleSession),
@@ -105,18 +130,12 @@ impl Translator {
             (&h.thumbs_down, Command::ThumbsDown),
             (&h.snapshot, Command::Snapshot),
         ];
-        Self {
-            hotkeys: hotkeys.into_iter().filter_map(|(t, c)| Some((Chord::parse(t).ok()?, c))).collect(),
-            mark: Chord::parse(&config.capture.mark_modifier).unwrap_or(Chord {
-                ctrl: true,
-                shift: true,
-                ..Chord::default()
-            }),
-            marking: None,
-            down: [false; 3],
-            eaten_keys: HashSet::new(),
-            last_move: 0,
-        }
+        self.hotkeys = hotkeys.into_iter().filter_map(|(t, c)| Some((Chord::parse(t).ok()?, c))).collect();
+        self.mark = Chord::parse(&config.capture.mark_modifier).unwrap_or(Chord {
+            ctrl: true,
+            shift: true,
+            ..Chord::default()
+        });
     }
 
     pub fn handle(&mut self, raw: Raw, cx: Context) -> Verdict {
@@ -382,6 +401,29 @@ mod tests {
         assert_eq!(v, Verdict::pass(Some(Input::Shortcut { combo: "meta+z".into() })));
         let v = t.handle(key(123, Mods { alt: true, ..Mods::default() }), REC);
         assert_eq!(v, Verdict::pass(Some(Input::Shortcut { combo: "alt+left".into() })));
+    }
+
+    #[test]
+    fn drags_count_from_the_moment_a_start_is_asked_for() {
+        let toggle = Input::Command(Command::ToggleSession);
+        assert_eq!(will_record(&toggle, false), Some(true));
+        assert_eq!(will_record(&toggle, true), Some(false));
+        let stop = Input::Command(Command::StopWithoutSending);
+        assert_eq!(will_record(&stop, true), Some(false));
+        assert_eq!(will_record(&stop, false), None);
+        assert_eq!(will_record(&Input::Tick, true), None);
+    }
+
+    #[test]
+    fn a_new_config_applies_without_losing_a_drag() {
+        let mut t = translator();
+        t.handle(down(0, MARK), REC);
+        let mut config = Config::default();
+        config.hotkeys.toggle = "ctrl+alt+shift+g".into();
+        t.configure(&config);
+        assert!(t.is_marking());
+        assert_eq!(t.handle(key(5, ALL), REC), Verdict::eat(Some(Input::Command(Command::ToggleSession))));
+        assert!(!t.handle(key(3, ALL), REC).swallow);
     }
 
     #[test]

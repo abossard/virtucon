@@ -40,7 +40,15 @@ asks again after each rebuild.
 | Take back the last mark | `Ctrl+Alt+Shift+Z` |
 | Screenshot now | `Ctrl+Alt+Shift+S` |
 
-On a Mac, `Alt` is `Option`.
+On a Mac, `Alt` is `Option`. On keyboards with `AltGr`, use the left `Alt` for letter keys,
+so that typing characters never triggers Pointback.
+
+The tray or menu bar menu also has **Listen to my voice** (your speech becomes timed
+remarks), **Open last session** and **Send last session**. To look before you send, stop
+with `Ctrl+Alt+Shift+X`, read the session, then send it, or set `send_on_stop = false`.
+
+Pointing while you talk counts too: every remark records where the pointer was, what was
+under it and a picture of that moment, whether or not you drew a mark.
 
 Each mark is highlighted on screen with the elements it touched, and a short panel says
 what went into the record, for example the button label, the chapter and the file line.
@@ -54,13 +62,14 @@ A folder under `~/Pointback`:
 
 | File | Content |
 |------|---------|
-| `feedback.md` | How the session developed, then everything in order, then the original files |
+| `feedback.md` | How the session developed, then marks, remarks and your actions in order, then the original files |
 | `session.json`, `timeline.jsonl` | The same as data, with every action and its time |
 | `shots/`, `crops/` | Screenshots, clean and with marks, and a cut-out per mark |
 | `drawing.svg`, `flow.mmd` | What you drew, and the arrows and order as a Mermaid chart |
 
 For each mark: accessibility labels and roles of the touched elements, marked text with its
-chapter path, and matching lines in your original files (set `[sources] roots`).
+chapter path, and matching lines in your original files. Pointback searches the folders in
+`[sources] roots` and the project folder of the agent that the window goes to.
 
 "How the session developed" lists facts only: things you returned to, words such as
 "actually" or "maybe" that you used, what you took back, pauses, and the order of windows.
@@ -69,7 +78,8 @@ Sentiment is a word-list match and shows the words it matched.
 ## Send feedback to an agent
 
 Edit the config file (`pointback config` prints its path). The
-[example](config.example.toml) shows every setting.
+[example](config.example.toml) shows every setting. Changes apply when the next session
+starts, except hotkeys and the mark key, which need a restart.
 
 ```toml
 [[agents]]
@@ -110,13 +120,14 @@ Why the instructions say this: [research notes](docs/research.md).
   reads to its provider.
 - Typed text is never recorded, only that keys were pressed and which shortcuts were used.
 - Password fields have no value in the record.
-- While a password manager is in front, nothing is recorded (`exclude_apps`).
+- A password manager (`exclude_apps`) is not read while in front: no text, no elements,
+  no remarks. On Windows it is also blacked out in screenshots where it is visible.
 - Screenshots show the whole display. Close what should not be seen.
 - With several agents, each gets only its own marks, and other windows are blacked out in
   its screenshots. A window lying on top of its window can still show.
-- Voice is off by default. On Windows it uses Microsoft's online speech recognition. On
-  macOS it runs on the device where the language supports that, and otherwise on Apple's
-  servers.
+- Voice is off by default. Turn it on in the menu, or with `[voice] enabled = true`. On
+  Windows it uses Microsoft's online speech recognition. On macOS it runs on the device
+  where the language supports that, and otherwise on Apple's servers.
 
 ## What has been verified
 

@@ -10,8 +10,10 @@ use pointback_core::config::Config;
 use pointback_core::model::RemarkSource;
 use pointback_core::platform::{Command, Input};
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -25,8 +27,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT};
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -39,6 +41,9 @@ const MENU_SNAPSHOT: usize = 4;
 const MENU_FOLDER: usize = 5;
 const MENU_CONFIG: usize = 6;
 const MENU_QUIT: usize = 7;
+const MENU_VOICE: usize = 8;
+const MENU_LAST: usize = 9;
+const MENU_SEND: usize = 10;
 const SNAPSHOT_TIMER: usize = 1;
 
 struct Overlay {
@@ -56,7 +61,7 @@ struct Note {
 }
 
 struct Ui {
-    config: Config,
+    config_path: PathBuf,
     queue: Arc<Queue>,
     link: Arc<Link>,
     overlays: Vec<Overlay>,
@@ -68,6 +73,8 @@ struct Ui {
     hidden: bool,
     taskbar_created: u32,
     quitting: bool,
+    /// Windows is signing out or shutting down.
+    ending: bool,
 }
 
 thread_local! {
@@ -105,7 +112,13 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(config: &Config, queue: Arc<Queue>, link: Arc<Link>, tray: bool) -> Result<Host, String> {
+    pub fn new(
+        config: &Config,
+        config_path: PathBuf,
+        queue: Arc<Queue>,
+        link: Arc<Link>,
+        tray: bool,
+    ) -> Result<Host, String> {
         register(w!("Pointback.Host"), Some(host_proc))?;
         register(w!("Pointback.Overlay"), Some(plain_proc))?;
         register(w!("Pointback.Note"), Some(note_proc))?;
@@ -116,8 +129,9 @@ impl Host {
         }
         .map_err(|e| format!("cannot create a window: {e}"))?;
         link.set_host(hwnd);
+        link.set_config(config.clone());
         let mut ui = Ui {
-            config: config.clone(),
+            config_path,
             queue,
             link,
             overlays: Vec::new(),
@@ -127,6 +141,7 @@ impl Host {
             hidden: false,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             quitting: false,
+            ending: false,
         };
         // Created up front so it is known whether captures can exclude them.
         for monitor in win::monitors() {
@@ -189,7 +204,7 @@ impl Ui {
             )
         }
         .map_err(|e| format!("cannot create the overlay: {e}"))?;
-        if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
+        if !leave_out_of_captures(hwnd) {
             self.link.hide_to_capture.store(true, Ordering::SeqCst);
         }
         self.overlays.push(Overlay { hwnd, area, shown: false });
@@ -228,16 +243,33 @@ impl Ui {
             hIcon: if recording { active } else { idle },
             ..Default::default()
         };
+        let key = self.link.config().hotkeys.toggle;
         let tip = if recording {
-            format!("Pointback: recording ({} stops)", self.config.hotkeys.toggle)
+            format!("Pointback: recording ({key} stops)")
         } else {
-            format!("Pointback ({} starts)", self.config.hotkeys.toggle)
+            format!("Pointback ({key} starts)")
         };
-        let tip = wide(&tip);
-        let n = tip.len().min(data.szTip.len() - 1);
-        data.szTip[..n].copy_from_slice(&tip[..n]);
+        fill(&mut data.szTip, &tip);
         unsafe {
             let _ = Shell_NotifyIconW(action, &data);
+        }
+    }
+
+    /// Show a notification at the tray icon.
+    fn notify(&self, title: &str, text: &str) {
+        let Some(host) = self.link.host() else { return };
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: host,
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        fill(&mut data.szInfoTitle, title);
+        fill(&mut data.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
         }
     }
 
@@ -249,6 +281,41 @@ impl Ui {
         self.quitting = true;
         self.queue.send(Msg::Quit);
     }
+}
+
+/// Copy `text` into a fixed, zero terminated field, cutting what does not fit.
+fn fill(field: &mut [u16], text: &str) {
+    let text = wide(text);
+    let n = text.len().min(field.len() - 1);
+    field[..n].copy_from_slice(&text[..n]);
+}
+
+/// False where the window would show up in captures (or blacken them).
+fn leave_out_of_captures(hwnd: HWND) -> bool {
+    win::can_exclude_from_capture() && unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+}
+
+/// What the notification at the start says. `problem` is why the config file
+/// could not be read.
+fn welcome(config: &Config, problem: Option<&str>) -> String {
+    let start = format!("{} starts a session, as does the tray icon's menu.", config.hotkeys.toggle);
+    match problem {
+        Some(error) => {
+            // The reason is the last line; a source excerpt may come before it.
+            let mut lines = error.lines().filter(|l| !l.trim().is_empty());
+            let place = lines.next().unwrap_or_default();
+            let reason = lines.next_back().map_or(String::new(), |reason| format!("{reason}\n"));
+            format!("{start}\nThe config file has an error, so the defaults apply: {reason}{place}")
+        }
+        None if config.voice.enabled => format!("{start}\nSessions listen to your voice."),
+        None => format!("{start}\nVoice is off; the menu turns it on."),
+    }
+}
+
+/// The newest stored session under `root`; their names start with the time.
+fn newest_session(root: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(root).ok()?;
+    entries.flatten().map(|e| e.path()).filter(|p| p.join("session.json").is_file()).max()
 }
 
 fn update_layered(hwnd: HWND, area: (i32, i32, i32, i32), pixels: &[u8]) -> Result<(), String> {
@@ -364,10 +431,18 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
             let _ = KillTimer(Some(hwnd), SNAPSHOT_TIMER);
             with(|u| u.queue.push(Input::Command(Command::Snapshot)));
         },
-        // Sign-out: stop the session so that it is stored.
-        WM_CLOSE | WM_ENDSESSION => {
-            close_note(true);
-            with(|u| u.quit());
+        // Sign-out or shutdown. With wparam 0 something else called it off.
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                end_session();
+            }
+        }
+        WM_CLOSE => {
+            // Also sent while signing out; that is not a second request.
+            if with(|u| u.ending) != Some(true) {
+                close_note(true);
+                with(|u| u.quit());
+            }
         }
         _ => {
             if with(|u| message == u.taskbar_created) == Some(true) {
@@ -377,6 +452,23 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
         }
     }
     LRESULT(0)
+}
+
+/// Windows may end the process as soon as every program has returned from the
+/// message, so stay until the session is stored.
+fn end_session() {
+    close_note(true);
+    let link = with(|u| {
+        u.ending = true;
+        if !u.quitting {
+            u.quit();
+        }
+        u.link.clone()
+    });
+    // Within the five seconds after which Windows calls a program hung.
+    if let Some(link) = link {
+        link.wait_finished(Duration::from_secs(4));
+    }
 }
 
 fn tray_area(host: HWND) -> Option<RECT> {
@@ -390,18 +482,20 @@ fn tray_area(host: HWND) -> Option<RECT> {
 }
 
 fn show_menu(host: HWND) {
-    let Some((config, recording, target)) =
-        with(|u| (u.config.clone(), u.link.recording.load(Ordering::SeqCst), u.link.target()))
-    else {
-        return;
-    };
+    let Some((link, config_path)) = with(|u| (u.link.clone(), u.config_path.clone())) else { return };
+    let (config, target) = (link.config(), link.target());
+    let recording = link.recording.load(Ordering::SeqCst);
+    let voice = link.voice.load(Ordering::SeqCst);
+    let last = link.last_bundle.lock().ok().and_then(|l| l.clone()).or_else(|| newest_session(&config.sessions_dir()));
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
-    let item = |id: usize, text: &str, enabled: bool| {
+    let entry = |id: usize, text: &str, state: MENU_ITEM_FLAGS| {
         let text = wide(text);
-        let state = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
         unsafe {
             let _ = AppendMenuW(menu, state, id, pcwstr(&text));
         }
+    };
+    let item = |id: usize, text: &str, enabled: bool| {
+        entry(id, text, if enabled { MF_STRING } else { MF_STRING | MF_GRAYED });
     };
     let separator = || unsafe {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -417,6 +511,10 @@ fn show_menu(host: HWND) {
     item(MENU_UNDO, &format!("Undo last mark\t{}", h.undo), recording);
     item(MENU_SNAPSHOT, &format!("Snapshot\t{}", h.snapshot), recording);
     separator();
+    entry(MENU_VOICE, "Listen to my voice", if voice { MF_STRING | MF_CHECKED } else { MF_STRING });
+    separator();
+    item(MENU_LAST, "Open last session", last.is_some());
+    item(MENU_SEND, "Send last session", last.is_some() && !recording);
     item(MENU_FOLDER, "Open sessions folder", true);
     item(MENU_CONFIG, "Open config", true);
     separator();
@@ -457,6 +555,13 @@ fn show_menu(host: HWND) {
             command(Command::ToggleSession);
         }
         MENU_NOTE => command(Command::Note),
+        MENU_VOICE => command(Command::ToggleVoice),
+        MENU_SEND => command(Command::SendLast),
+        MENU_LAST => {
+            if let Some(dir) = last {
+                open(&dir.to_string_lossy(), None);
+            }
+        }
         MENU_UNDO => command(Command::Undo),
         // After the menu has faded from the screen.
         MENU_SNAPSHOT => unsafe {
@@ -468,14 +573,13 @@ fn show_menu(host: HWND) {
             open(&dir.to_string_lossy(), None);
         }
         MENU_CONFIG => {
-            let path = Config::default_path();
-            if !path.exists() {
-                if let Some(parent) = path.parent() {
+            if !config_path.exists() {
+                if let Some(parent) = config_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                let _ = std::fs::write(&path, EXAMPLE_CONFIG);
+                let _ = std::fs::write(&config_path, EXAMPLE_CONFIG);
             }
-            open("notepad.exe", Some(&format!("\"{}\"", path.display())));
+            open("notepad.exe", Some(&format!("\"{}\"", config_path.display())));
         }
         MENU_QUIT => {
             close_note(true);
@@ -572,7 +676,7 @@ fn open_note() {
             CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
         );
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        leave_out_of_captures(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         font
     };
@@ -652,50 +756,92 @@ fn alert(message: &str) {
     }
 }
 
-pub fn run(config: Config) -> Result<(), String> {
+pub fn run(config: Config, config_path: PathBuf) -> Result<(), String> {
     win::set_dpi_aware();
+    let mut attached = [0u32; 2];
+    // Started by double click: the console that came with it is only ours.
+    let own_console = unsafe { GetConsoleProcessList(&mut attached) } == 1;
+    if own_console {
+        // First, or its empty window covers a message box.
+        unsafe {
+            let _ = FreeConsole();
+        }
+    }
+    let result = app(config, config_path);
+    // Without a console nobody would see the error.
+    if let (Err(message), true) = (&result, own_console) {
+        alert(message);
+    }
+    result
+}
+
+fn app(config: Config, config_path: PathBuf) -> Result<(), String> {
     unsafe {
         let mutex = CreateMutexW(None, false, w!("Local\\Pointback.Instance"));
-        let running = GetLastError() == ERROR_ALREADY_EXISTS;
-        // Started by double click: the console that came with it is only ours.
-        let mut attached = [0u32; 2];
-        let own_console = GetConsoleProcessList(&mut attached) == 1;
-        let message = "Pointback is already running (see the tray)";
-        if own_console {
-            // First, or its empty window covers the message box.
-            let _ = FreeConsole();
-            if running {
-                alert(message);
-            }
-        }
-        if running {
-            return Err(message.into());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return Err("Pointback is already running (see the tray)".into());
         }
         // The handle stays open until the process ends.
         mutex.map_err(|e| format!("cannot check for a running Pointback: {e}"))?;
     }
     let queue = Arc::new(Queue::default());
     let link = Arc::new(Link::default());
-    let host = Host::new(&config, queue.clone(), link.clone(), true)?;
+    let host = Host::new(&config, config_path.clone(), queue.clone(), link.clone(), true)?;
     let worker = {
-        let (config, queue, link) = (config.clone(), queue.clone(), link.clone());
+        let (config, path, queue, link) = (config.clone(), config_path.clone(), queue.clone(), link.clone());
         std::thread::Builder::new()
             .name("engine".into())
-            .spawn(move || worker::run(config, queue, link))
+            .spawn(move || worker::run(config, path, queue, link))
             .map_err(|e| e.to_string())?
     };
     let hooks = hooks::install(&config, queue.clone(), link)?;
+    let problem = Config::load(&config_path).err();
+    with(|u| u.notify("Pointback is running", &welcome(&config, problem.as_deref())));
     host.pump();
     drop(hooks);
     queue.send(Msg::Quit);
     if !worker.is_finished() {
         // Give it a moment to store the session.
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
     }
     if worker.is_finished() && worker.join().is_err() {
-        let message = "Pointback stopped because of an internal error";
-        alert(message);
-        return Err(message.into());
+        return Err("Pointback stopped because of an internal error".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_start_notification_names_the_key_and_fits() {
+        let mut config = Config::default();
+        let text = welcome(&config, None);
+        assert!(text.contains("ctrl+alt+shift+f") && text.contains("Voice is off"), "{text}");
+        config.voice.enabled = true;
+        assert!(!welcome(&config, None).contains("off"));
+        let broken = Config::parse("project = \"C:\\Users\"").unwrap_err();
+        let shown = welcome(&config, Some(&format!("C:\\x\\config.toml: {broken}")));
+        assert!(shown.contains("unicode") && !shown.contains('|'), "{shown}");
+        let mut field = [0u16; 256];
+        fill(&mut field, &welcome(&config, Some(&"x".repeat(400))));
+        assert_eq!(field[255], 0);
+        assert!(String::from_utf16_lossy(&field).starts_with("ctrl+alt+shift+f starts"));
+    }
+
+    #[test]
+    fn finds_the_newest_stored_session() {
+        let root = std::env::temp_dir().join(format!("pb-last-{}", std::process::id()));
+        for name in ["2026-01-02_10-00-00Z", "2026-03-01_09-00-00Z", "2026-03-01_09-00-00Z-2", "2027-01-01_00-00-00Z"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            // The newest folder has nothing stored in it.
+            if !name.starts_with("2027") {
+                std::fs::write(root.join(name).join("session.json"), "{}").unwrap();
+            }
+        }
+        assert_eq!(newest_session(&root), Some(root.join("2026-03-01_09-00-00Z-2")));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(newest_session(&root), None);
+    }
 }

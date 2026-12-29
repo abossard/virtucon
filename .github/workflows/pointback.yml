@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # Two Mac architectures: Apple silicon and Intel runners queue separately.
+        os: [windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
 
@@ -50,7 +51,7 @@ jobs:
           ${timeout_cmd:+$timeout_cmd 180} ./target/release/pointback selftest selftest-out 2>&1 | tee selftest.log || status=$?
           # One annotation with every line: GitHub keeps only ten per step.
           report=$(tr -d '\r' < selftest.log | head -80 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-          echo "::notice title=Self-test on ${{ runner.os }}::$report"
+          echo "::notice title=Self-test on ${{ matrix.os }}::$report"
           exit $status
 
       - name: Package (macOS)
@@ -70,7 +71,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: pointback-${{ runner.os }}
+          name: pointback-${{ matrix.os }}
           path: |
             pointback/dist/
             pointback/selftest-out/

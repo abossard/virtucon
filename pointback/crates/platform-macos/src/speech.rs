@@ -1,6 +1,7 @@
 //! Voice remarks: SFSpeechRecognizer fed by AVAudioEngine. All recognizer and
 //! engine objects live on one thread of their own.
 
+use crate::helpers::Outage;
 use crate::utterance::{Segmenter, Utterance};
 use crate::worker::now_ms;
 use block2::RcBlock;
@@ -167,6 +168,25 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Cmd>, heard: impl Fn(Utterance), problem: i
     }
 }
 
+/// The recognizer for `language`, or for the system's language when empty.
+fn recognizer(language: &str) -> Result<Retained<SFSpeechRecognizer>, String> {
+    let named = |name: &NSString| {
+        let locale = NSLocale::localeWithLocaleIdentifier(name);
+        // SAFETY: plain initializer.
+        unsafe { SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale) }
+    };
+    if !language.is_empty() {
+        return named(&NSString::from_str(language)).ok_or_else(|| format!("no speech recognition for '{language}'"));
+    }
+    NSLocale::preferredLanguages()
+        .firstObject()
+        .and_then(|first| named(&first))
+        // The recognizer's own idea of the person's language.
+        // SAFETY: plain initializer.
+        .or_else(|| unsafe { SFSpeechRecognizer::init(SFSpeechRecognizer::alloc()) })
+        .ok_or_else(|| "no speech recognition for the system language; set voice.language in the config".into())
+}
+
 /// The request the microphone currently feeds.
 struct Feed(Option<Retained<SFSpeechAudioBufferRecognitionRequest>>);
 
@@ -184,16 +204,15 @@ struct Live {
     opened: u64,
     quick_failures: u32,
     last_error: String,
+    /// Set while the audio is down.
+    outage: Outage,
 }
 
 impl Live {
     fn start(language: &str, tx: Sender<Cmd>) -> Result<Live, String> {
         authorize()?;
-        let locale = NSLocale::localeWithLocaleIdentifier(&NSString::from_str(language));
-        // SAFETY: plain initializers.
-        let recognizer = unsafe { SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale) }
-            .ok_or_else(|| format!("no speech recognition for '{language}'"))?;
-        // SAFETY: as above.
+        let recognizer = recognizer(language)?;
+        // SAFETY: plain initializer.
         let engine = unsafe { AVAudioEngine::new() };
         let mut live = Live {
             tx,
@@ -205,6 +224,7 @@ impl Live {
             opened: 0,
             quick_failures: 0,
             last_error: String::new(),
+            outage: Outage::default(),
         };
         live.open();
         live.start_audio()?;
@@ -304,6 +324,11 @@ impl Live {
     fn tick(&mut self, heard: &impl Fn(Utterance)) -> Result<(), String> {
         let now = now_ms();
         self.segmenter.expire(now).into_iter().for_each(heard);
+        // A change of audio device stops the engine.
+        // SAFETY: property read.
+        if !unsafe { self.engine.isRunning() } && !self.restart_audio(now)? {
+            return Ok(());
+        }
         if self.segmenter.wants_restart(now) {
             self.end_request();
         }
@@ -313,20 +338,45 @@ impl Live {
             }
             self.open();
         }
-        // A change of audio device stops the engine.
-        // SAFETY: property read.
-        if !unsafe { self.engine.isRunning() } {
-            self.start_audio()?;
-        }
         Ok(())
     }
 
-    fn finish(mut self, rx: &Receiver<Cmd>, queued: &mut VecDeque<Cmd>) -> Vec<Utterance> {
+    /// Start over with a new engine: an old one can still report the old
+    /// device's format, and a tap with that raises an exception that ends the
+    /// app. The new device may be missing for a moment, so this is tried for a
+    /// while. True once audio runs again.
+    fn restart_audio(&mut self, now: u64) -> Result<bool, String> {
+        if self.outage.begin(now) {
+            self.silence();
+            // The words so far; the next request may have another sample rate.
+            self.end_request();
+        }
+        if !self.outage.due(now) {
+            return Ok(false);
+        }
+        // SAFETY: plain initializer.
+        self.engine = unsafe { AVAudioEngine::new() };
+        match self.start_audio() {
+            Ok(()) => {
+                self.outage.end();
+                self.open();
+                Ok(true)
+            }
+            Err(e) if self.outage.too_long(now) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn silence(&self) {
         // SAFETY: removing a tap that may not exist is allowed.
         unsafe {
             self.engine.inputNode().removeTapOnBus(0);
             self.engine.stop();
         }
+    }
+
+    fn finish(mut self, rx: &Receiver<Cmd>, queued: &mut VecDeque<Cmd>) -> Vec<Utterance> {
+        self.silence();
         self.end_request();
         let mut rest = Vec::new();
         let deadline = Instant::now() + Duration::from_millis(1500);

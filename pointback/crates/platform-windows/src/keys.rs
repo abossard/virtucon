@@ -81,14 +81,28 @@ fn name(vk: u32) -> Option<String> {
     Some(fixed.to_string())
 }
 
-/// `altgr` is the right Alt key: on many layouts it types characters, so such
-/// a press must count as typing, or the typed text would leak as "shortcuts".
-pub fn classify(vk: u32, mods: Mods, altgr: bool, hotkeys: &[(Chord, Command)]) -> Key {
+/// What a press means. `altgr` says that the right Alt key is down: on many
+/// layouts it types characters. `types` is asked for Ctrl+Alt, which Windows
+/// treats as AltGr too, and says whether the layout types a character then.
+/// Both must count as typing, or typed text would leak as "shortcuts", and a
+/// hotkey on the right Alt key would swallow letters in every program.
+pub fn classify(
+    vk: u32,
+    mods: Mods,
+    altgr: bool,
+    types: impl FnOnce() -> bool,
+    hotkeys: &[(Chord, Command)],
+) -> Key {
     let Some(name) = name(vk) else { return Key::Typed };
+    // Arrows, function keys and the like never type, so AltGr may be used there.
+    let may_type = name.len() == 1 || name == "space";
+    if altgr && may_type {
+        return Key::Typed;
+    }
     if let Some((_, command)) = hotkeys.iter().find(|(c, _)| c.key == name && mods.are(c)) {
         return Key::Command(*command);
     }
-    if altgr || !(mods.ctrl || mods.alt || mods.meta) {
+    if altgr || !(mods.ctrl || mods.alt || mods.meta) || (mods.ctrl && mods.alt && !mods.meta && types()) {
         return Key::Typed;
     }
     let mut combo = String::new();
@@ -107,24 +121,44 @@ mod tests {
 
     const CTRL: Mods = Mods { ctrl: true, alt: false, shift: false, meta: false };
 
+    const ALL: Mods = Mods { ctrl: true, alt: true, shift: true, meta: false };
+    const CTRL_ALT: Mods = Mods { ctrl: true, alt: true, shift: false, meta: false };
+
+    fn no() -> bool {
+        false
+    }
+
     #[test]
     fn hotkeys_need_exact_modifiers() {
         let keys = hotkeys(&Config::default());
-        let all = Mods { ctrl: true, alt: true, shift: true, meta: false };
-        assert_eq!(classify(0x46, all, false, &keys), Key::Command(Command::ToggleSession));
-        assert_eq!(classify(0x26, all, false, &keys), Key::Command(Command::ThumbsUp));
-        assert_eq!(classify(0x46, CTRL, false, &keys), Key::Shortcut("ctrl+f".into()));
+        assert_eq!(classify(0x46, ALL, false, no, &keys), Key::Command(Command::ToggleSession));
+        assert_eq!(classify(0x26, ALL, false, no, &keys), Key::Command(Command::ThumbsUp));
+        assert_eq!(classify(0x46, CTRL, false, no, &keys), Key::Shortcut("ctrl+f".into()));
+    }
+
+    #[test]
+    fn altgr_letters_are_never_hotkeys() {
+        let keys = hotkeys(&Config::default());
+        // AltGr+Shift+S, Z, X and N type capitals on a Polish keyboard.
+        for vk in [0x53, 0x5A, 0x58, 0x4E] {
+            assert_eq!(classify(vk, ALL, true, no, &keys), Key::Typed);
+        }
+        // Arrows type nothing, so either Alt key works there.
+        assert_eq!(classify(0x26, ALL, true, no, &keys), Key::Command(Command::ThumbsUp));
+        // With the left Alt key the hotkey still counts, whatever the layout types.
+        assert_eq!(classify(0x53, ALL, false, || true, &keys), Key::Command(Command::Snapshot));
     }
 
     #[test]
     fn typing_carries_no_content() {
         let shift = Mods { shift: true, ..Mods::default() };
-        assert_eq!(classify(0x41, shift, false, &[]), Key::Typed);
-        // AltGr+Q types "@" on a German keyboard.
-        let altgr = Mods { ctrl: true, alt: true, ..Mods::default() };
-        assert_eq!(classify(0x51, altgr, true, &[]), Key::Typed);
+        assert_eq!(classify(0x41, shift, false, no, &[]), Key::Typed);
+        // AltGr+Q types "@" on a German keyboard, and so does Ctrl+Alt+Q.
+        assert_eq!(classify(0x51, CTRL_ALT, true, no, &[]), Key::Typed);
+        assert_eq!(classify(0x51, CTRL_ALT, false, || true, &[]), Key::Typed);
+        assert_eq!(classify(0x54, CTRL_ALT, false, no, &[]), Key::Shortcut("ctrl+alt+t".into()));
         // Alt codes and injected unicode (dictation).
-        assert_eq!(classify(0x61, Mods { alt: true, ..Mods::default() }, false, &[]), Key::Typed);
-        assert_eq!(classify(0xE7, CTRL, false, &[]), Key::Typed);
+        assert_eq!(classify(0x61, Mods { alt: true, ..Mods::default() }, false, no, &[]), Key::Typed);
+        assert_eq!(classify(0xE7, CTRL, false, no, &[]), Key::Typed);
     }
 }
