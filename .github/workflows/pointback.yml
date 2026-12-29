@@ -1,0 +1,75 @@
+name: Pointback
+
+on:
+  push:
+    paths: ['pointback/**', '.github/workflows/pointback.yml']
+  pull_request:
+    paths: ['pointback/**', '.github/workflows/pointback.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: pointback
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+
+      # Failures are repeated as annotations so they can be read without the log.
+      - name: Lint
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee lint.log || {
+            grep -A6 -E '^(error|warning)' lint.log | head -60 | sed 's/^/::error::/'; exit 1; }
+
+      - name: Test
+        run: |
+          cargo test --workspace 2>&1 | tee test.log || {
+            grep -B2 -A8 -E '(panicked|FAILED|^error)' test.log | head -60 | sed 's/^/::error::/'; exit 1; }
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Self-test on the real OS
+        run: |
+          status=0
+          timeout_cmd=$(command -v timeout || command -v gtimeout || true)
+          ${timeout_cmd:+$timeout_cmd 180} ./target/release/pointback selftest selftest-out 2>&1 | tee selftest.log || status=$?
+          sed -n 's/^\(.*\)$/::notice::\1/p' selftest.log | head -40
+          exit $status
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          ../pointback/packaging/macos/bundle.sh
+          mkdir -p dist
+          app=$(find . -maxdepth 4 -type d -name Pointback.app | head -1)
+          ditto -c -k --keepParent "$app" dist/Pointback-macos.zip
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p dist
+          cp target/release/pointback.exe config.example.toml README.md dist/
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pointback-${{ runner.os }}
+          path: |
+            pointback/dist/
+            pointback/selftest-out/
+          if-no-files-found: ignore

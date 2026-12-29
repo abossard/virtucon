@@ -1,25 +1,97 @@
-#![cfg(target_os = "macos")]
+//! The macOS backend. Event handling, speech segmentation, agent start and
+//! text helpers make no OS calls and are built and tested everywhere.
 
-use pointback_core::config::Config;
-use pointback_core::handoff::LaunchPlan;
-use std::path::Path;
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-/// Run the tray or menu bar app until the person quits.
-pub fn run(_config: Config) -> Result<(), String> {
-    todo!()
-}
+#[cfg(unix)]
+mod agent;
+mod input;
+mod text;
+mod utterance;
 
-/// Start an agent outside a running app (`pointback send`).
-pub fn launch(_plan: &LaunchPlan) -> Result<(), String> {
-    todo!()
-}
+#[cfg(target_os = "macos")]
+mod ax;
+#[cfg(target_os = "macos")]
+mod capture;
+#[cfg(target_os = "macos")]
+mod overlay;
+#[cfg(target_os = "macos")]
+mod perms;
+#[cfg(target_os = "macos")]
+mod screen;
+#[cfg(target_os = "macos")]
+mod selftest;
+#[cfg(target_os = "macos")]
+mod speech;
+#[cfg(target_os = "macos")]
+mod tap;
+#[cfg(target_os = "macos")]
+mod ui;
+#[cfg(target_os = "macos")]
+mod worker;
 
-pub fn set_clipboard(_text: &str) -> Result<(), String> {
-    todo!()
-}
+#[cfg(target_os = "macos")]
+pub use app::{launch, run, selftest, set_clipboard};
 
-/// Check against the real OS that windows, elements, capture and overlay work,
-/// writing a session into `dir`. Prints one line per check.
-pub fn selftest(_dir: &Path) -> Result<(), String> {
-    todo!()
+#[cfg(target_os = "macos")]
+mod app {
+    use crate::{agent, perms, tap, ui, worker};
+    use objc2::rc::autoreleasepool;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSPasteboard, NSPasteboardTypeString};
+    use objc2_foundation::NSString;
+    use pointback_core::config::{home_dir, Config};
+    use pointback_core::handoff::LaunchPlan;
+    use std::io::IsTerminal;
+    use std::path::Path;
+
+    /// Run the tray or menu bar app until the person quits.
+    pub fn run(config: Config) -> Result<(), String> {
+        let mtm = MainThreadMarker::new().ok_or("the app must run on the main thread")?;
+        // An app started from the Finder lacks the folders of agent programs.
+        // Set this before any thread exists.
+        let shell = (!std::io::stdin().is_terminal()).then(agent::login_shell_path).flatten();
+        let current = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", agent::search_path(&current, shell.as_deref(), &home_dir()));
+
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui::install(mtm, tx.clone(), config.sessions_dir(), &config.hotkeys);
+
+        let have = perms::check();
+        perms::request(have);
+        if !have.all() {
+            ui::show_permissions_soon();
+        }
+        tap::configure(config.clone(), tx.clone());
+        tap::ensure();
+        std::thread::Builder::new()
+            .name("pointback-worker".into())
+            .spawn(move || worker::run(config, rx, tx))
+            .map_err(|e| format!("could not start the worker: {e}"))?;
+        app.run();
+        Ok(())
+    }
+
+    /// Start an agent outside a running app (`pointback send`).
+    pub fn launch(plan: &LaunchPlan) -> Result<(), String> {
+        autoreleasepool(|_| agent::launch(plan))
+    }
+
+    pub fn set_clipboard(text: &str) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            // SAFETY: reading an exported constant.
+            let ok = board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+            ok.then_some(()).ok_or_else(|| "could not write to the clipboard".into())
+        })
+    }
+
+    /// Check against the real OS that windows, elements, capture and overlay
+    /// work, writing a session into `dir`. Prints one line per check.
+    pub fn selftest(dir: &Path) -> Result<(), String> {
+        crate::selftest::run(dir)
+    }
 }
