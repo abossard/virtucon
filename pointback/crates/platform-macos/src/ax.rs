@@ -4,7 +4,7 @@
 
 use crate::helpers::Searched;
 use crate::screen::{self, Win};
-use crate::text::{file_url_path, role, truncate, whole_words};
+use crate::text::{covers_text, file_url_path, role, truncate, whole_words};
 use objc2_application_services::{AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFNumber, CFRange, CFRetained, CFString, CFType, CGPoint, CGSize, CFURL,
@@ -188,6 +188,12 @@ impl Ax {
             if let (Some(a), Some(b)) = (first, last) {
                 let start = a.location.min(b.location).max(0);
                 let end = (a.location + a.length).max(b.location + b.length).max(start);
+                // A point beside all text snaps to the nearest character; that
+                // is not a hit.
+                let range = CFRange { location: start, length: end - start };
+                if bounds_of(&current, range).is_some_and(|b| b.intersection(&area).is_none()) {
+                    return None;
+                }
                 let mut context = around(&current, start, end, true)?;
                 context.headings = chapter(&current);
                 return Some(context);
@@ -203,7 +209,7 @@ impl Ax {
             .walk(area)
             .into_iter()
             .filter(|(e, _)| {
-                matches!(e.role.as_str(), "text" | "textfield") && !e.secure && area.contains(e.bounds.center())
+                matches!(e.role.as_str(), "text" | "textfield") && !e.secure && covers_text(area, e.bounds)
             })
             .collect();
         let (_, first) = found.first()?;

@@ -1,5 +1,15 @@
 //! Small pure helpers: accessibility role names, file URLs, text offsets.
 
+use pointback_core::geom::Rect;
+
+/// Whether a mark over `area` means the text element at `element`. The centre
+/// alone is not enough: a small stroke in the empty part of a large text view
+/// would then count as marking the whole document.
+pub fn covers_text(area: Rect, element: Rect) -> bool {
+    area.contains(element.center())
+        && area.intersection(&element).is_some_and(|i| i.area() >= 0.25 * element.area())
+}
+
 /// Map an AX role and subrole to the roles of `pointback_core::model::Element`.
 pub fn role(role: &str, subrole: &str) -> &'static str {
     match (role, subrole) {
@@ -83,6 +93,17 @@ pub fn whole_words(units: &[u16], start: usize, end: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stroke_in_a_large_text_view_does_not_mark_all_of_it() {
+        // Measured on a real Mac: TextEdit's text view and a stroke in its blank middle.
+        let view = Rect::new(213.0, 103.0, 646.0, 390.0);
+        let stroke = Rect::new(503.0, 271.0, 80.0, 40.0);
+        assert!(stroke.contains(view.center()));
+        assert!(!covers_text(stroke, view));
+        let label = Rect::new(520.0, 280.0, 40.0, 16.0);
+        assert!(covers_text(stroke, label));
+    }
 
     #[test]
     fn roles() {
