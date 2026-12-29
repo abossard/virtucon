@@ -158,9 +158,8 @@ Why the instructions say this: [research notes](docs/research.md).
 | Gestures, chapter and file lookup, sentiment, rendering, engine, handoff | Automated tests; `pointback demo` runs a whole session on a simulated screen |
 | Windows | On a GitHub runner (Windows Server 2025): lint, tests, build, and a self-test of screen capture, UI Automation, overlay and password protection |
 | Windows input: hotkeys, hooks, tray, note box, starting agents | Only under Wine, with simulated input |
-| macOS on Intel | On a GitHub runner (macOS 15) with permissions already granted: lint, tests, build, and a self-test of screen capture, accessibility, overlay and event tap; `Pointback.app` was packaged |
+| macOS on Intel and Apple silicon | On GitHub runners with permissions already granted: lint, tests, build, and a self-test of screen capture, accessibility, overlay and event tap; `Pointback.app` was packaged |
 | macOS input: menu, hotkeys, mouse events, note panel, permission prompts, the packaged app | Not run |
-| macOS on Apple silicon | Not run yet |
 | Voice | Not run anywhere |
 | Gesture thresholds | Tuned on generated strokes, not on real hand movement |
 | Agents following the instructions | Not tried |
