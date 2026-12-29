@@ -22,7 +22,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, WindowFromPoint,
-    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 /// Prefix of the class names of Pointback's own windows.
@@ -165,17 +166,25 @@ pub fn window_at(p: Point) -> Option<HWND> {
         .find(|&h| is_shown(h) && !is_own(h) && ex_style(h) & click_through != click_through && bounds(h).contains(p))
 }
 
+/// Whether a window with these styles hides what is below it. Layered and
+/// click-through windows may be see-through. So may one without a redirection
+/// bitmap, as overlays are; but browsers, terminals and Store apps draw that way
+/// too, and those have a caption or a sizing border.
+fn covers(style: u32, ex_style: u32) -> bool {
+    let framed = style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0;
+    ex_style & (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 == 0 && (framed || ex_style & WS_EX_NOREDIRECTIONBITMAP.0 == 0)
+}
+
 /// What is visible, from the top down: each window's area and whether it
 /// belongs to an app that `private` names. A window that may be see-through
 /// does not count as covering what is below it, so it is left out.
 pub fn private_stack(private: impl Fn(&str) -> bool) -> Vec<(Rect, bool)> {
-    let see_through = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP).0;
     top_windows()
         .into_iter()
         .filter(|&h| is_shown(h) && !is_own(h))
         .filter_map(|h| {
             let hidden = private(&app_of(h).1);
-            (hidden || ex_style(h) & see_through == 0).then(|| (bounds(h), hidden))
+            (hidden || covers(style(h), ex_style(h))).then(|| (bounds(h), hidden))
         })
         .collect()
 }
@@ -317,6 +326,22 @@ pub fn monitor_rect(monitor: HMONITOR) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{WS_BORDER, WS_OVERLAPPEDWINDOW, WS_POPUP};
+
+    #[test]
+    fn only_overlays_are_taken_to_be_see_through() {
+        let frame = WS_OVERLAPPEDWINDOW.0;
+        let direct = WS_EX_NOREDIRECTIONBITMAP.0;
+        assert!(covers(frame, 0));
+        // Browsers, terminals and Store apps draw without a redirection bitmap.
+        assert!(covers(frame, direct));
+        assert!(covers(WS_CAPTION.0, direct) && covers(WS_POPUP.0 | WS_THICKFRAME.0, direct));
+        // So do overlays, which have no frame.
+        assert!(!covers(WS_POPUP.0, direct));
+        assert!(!covers(WS_POPUP.0 | WS_BORDER.0, direct));
+        assert!(!covers(frame, WS_EX_LAYERED.0));
+        assert!(!covers(frame, direct | WS_EX_TRANSPARENT.0));
+    }
 
     #[test]
     fn a_file_check_that_hangs_is_given_up() {

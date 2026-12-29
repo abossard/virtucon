@@ -263,8 +263,9 @@ impl Worker {
 
     fn show_state(&self) {
         let (recording, voice) = (self.recording, self.voice);
-        let hotkey = self.engine.config().hotkeys.toggle.clone();
-        ui::on_main(move |mtm| ui::show_state(mtm, recording, voice, &hotkey));
+        let config = self.engine.config();
+        let (hotkey, send) = (config.hotkeys.toggle.clone(), config.routing.send_on_stop);
+        ui::on_main(move |mtm| ui::show_state(mtm, recording, voice, &hotkey, send));
     }
 
     fn after_start(&mut self) {

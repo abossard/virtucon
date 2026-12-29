@@ -921,6 +921,32 @@ fn another_agents_window_under_the_pointer_is_not_read_into_a_remark() {
 }
 
 #[test]
+fn a_remark_takes_nothing_from_a_window_that_was_just_left() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| {
+        two_agents(&t.0, c);
+        c.voice.enabled = true;
+    });
+    // Both fill the screen, one over the other.
+    let full = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    s.platform.window = Some(page(1, "Chrome", "Shop", full, "Place order"));
+    s.wait(600);
+    let at = s.platform.window.as_ref().unwrap().elements[0].bounds.center();
+    s.glide(&[at]);
+    s.wait(1500);
+    // Switched by keyboard and spoken at once, before anything was read again.
+    s.platform.window = Some(page(2, "Code", "Thesis", full, "Chapter two"));
+    s.wait(100);
+    s.say("shorter", 1500, RemarkSource::Voice);
+    let r = &current(&s).remarks[0];
+    assert_eq!(r.window.as_ref().unwrap().title, "Thesis");
+    assert_ne!(r.pointed.as_ref().map(|e| e.name.as_str()), Some("Place order"));
+    if let Some(id) = r.screenshot {
+        assert_eq!(current(&s).screenshots[id as usize - 1].window.as_ref().unwrap().title, "Thesis");
+    }
+}
+
+#[test]
 fn a_snapshot_of_an_unchanged_screen_is_still_recorded() {
     let t = Temp::new();
     let mut s = start(&t.0);

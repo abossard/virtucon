@@ -92,11 +92,10 @@ impl Pointing {
 
     pub fn push(&mut self, mut moment: Moment) {
         self.stale = false;
-        // An unchanged screen is held in memory once.
-        if let (Some(new), Some(old)) =
-            (&mut moment.picture, self.moments.iter().rev().find_map(|m| m.picture.as_ref()))
-        {
-            if new.0 == old.0 {
+        // Equal screens are held in memory once, also when others came between,
+        // as with a blinking text caret.
+        if let Some(new) = &mut moment.picture {
+            if let Some(old) = self.moments.iter().filter_map(|m| m.picture.as_ref()).find(|p| p.0 == new.0) {
                 *new = old.clone();
             }
         }
@@ -129,9 +128,18 @@ impl Pointing {
         self.moments.clear();
     }
 
-    /// What was pointed at when words from `at` to `end` began.
-    pub fn find(&self, at: Millis, end: Millis, typed: bool) -> Pointed {
-        if let Some(noted) = self.noted.as_ref().filter(|n| typed && n.at.abs_diff(at) <= NOTE_MS) {
+    /// What was pointed at when words from `at` to `end` began. Only moments
+    /// that `about` accepts by their front window count: what was read from a
+    /// window that was left must not pass for part of another one.
+    pub fn find(
+        &self,
+        at: Millis,
+        end: Millis,
+        typed: bool,
+        about: impl Fn(Option<&WindowInfo>) -> bool,
+    ) -> Pointed {
+        let noted = self.noted.as_ref().filter(|n| typed && n.at.abs_diff(at) <= NOTE_MS);
+        if let Some(noted) = noted.filter(|n| about(n.window.as_ref())) {
             return Pointed {
                 pos: noted.pos,
                 element: noted.element.clone(),
@@ -139,7 +147,8 @@ impl Pointing {
             };
         }
         let then = self.path.iter().rev().find(|s| s.0 <= at).map(|s| s.1);
-        let before = self.moments.iter().rev().find(|m| m.at <= at);
+        let moments = || self.moments.iter().filter(|m| about(m.window.as_ref()));
+        let before = moments().rev().find(|m| m.at <= at);
         let resting = before.filter(|m| match (m.pos, then) {
             (Some(a), Some(b)) => a.distance(b) <= NEAR,
             (a, b) => a == b,
@@ -147,7 +156,7 @@ impl Pointing {
         // Else the first place the pointer came to rest while speaking.
         let arrived = || {
             let until = end.min(at + ARRIVES_MS);
-            self.moments.iter().find(|m| m.at > at && m.at <= until && m.pos.is_some())
+            moments().find(|m| m.at > at && m.at <= until && m.pos.is_some())
         };
         let chosen = resting.or_else(arrived);
         let picture = chosen.into_iter().chain(before).find_map(|m| {
@@ -159,5 +168,24 @@ impl Pointing {
             element: chosen.and_then(|m| m.element.clone()),
             picture,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_blinking_screen_is_not_held_in_memory_again_and_again() {
+        let mut pointing = Pointing::default();
+        // A text caret: the screen goes back and forth between two states.
+        for i in 0..40 {
+            let picture = Some((i % 2, Arc::new(Screenshot::default())));
+            pointing.push(Moment { at: i * GAP_MS, pos: None, element: None, window: None, picture });
+        }
+        let held: HashSet<_> =
+            pointing.moments.iter().filter_map(|m| m.picture.as_ref()).map(|p| Arc::as_ptr(&p.1)).collect();
+        assert_eq!(held.len(), 2);
     }
 }

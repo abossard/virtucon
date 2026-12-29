@@ -44,6 +44,20 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # A window to read, and a check of whether this runner can capture at all.
+      - name: Prepare the desktop (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          printf 'Pointback test document\nSecond line of the test document\n' > "$RUNNER_TEMP/pointback-test.txt"
+          open -a TextEdit "$RUNNER_TEMP/pointback-test.txt"
+          sleep 8
+          mkdir -p selftest-out
+          if /usr/sbin/screencapture -x selftest-out/reference.png; then
+            echo "::notice::screencapture works on ${{ matrix.os }}"
+          else
+            echo "::notice::screencapture fails on ${{ matrix.os }}"
+          fi
+
       - name: Self-test on the real OS
         run: |
           status=0

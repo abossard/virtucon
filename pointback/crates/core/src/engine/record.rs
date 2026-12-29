@@ -790,7 +790,10 @@ impl Recording {
         let link = super::marks::mark_for(&self.session.marks, at, limit, |m| {
             route.is_none_or(|agent| agent == mark_destination(cx.config, m))
         });
-        let pointed = self.pointing.find(at, limit, typed);
+        let pointed = self.pointing.find(at, limit, typed, |front| {
+            front.map(|w| w.id) == window.as_ref().map(|w| w.id)
+                && destination(cx.config, front) == destination(cx.config, window.as_ref())
+        });
         let screenshot =
             pointed.picture.map(|(taken, front, picture)| self.store(cx, picture, "remark", taken, front));
         let id = self.session.remarks.len() as u32 + 1;

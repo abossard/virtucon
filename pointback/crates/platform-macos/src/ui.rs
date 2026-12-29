@@ -301,7 +301,8 @@ pub fn install(mtm: MainThreadMarker, tx: Sender<Msg>, config_path: PathBuf, con
     let app = NSApplication::sharedApplication(mtm);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     MENU.set(Some(Menu { controller, status, toggle, in_session, between_sessions, voice }));
-    show_state(mtm, false, config.voice.enabled, &config.hotkeys.toggle);
+    let send = config.routing.send_on_stop;
+    show_state(mtm, false, config.voice.enabled, &config.hotkeys.toggle, send);
     edit_menu(mtm);
 }
 
@@ -326,14 +327,19 @@ fn edit_menu(mtm: MainThreadMarker) {
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&main));
 }
 
-/// `hotkey` starts and stops a session and is shown in the menu.
-pub fn show_state(mtm: MainThreadMarker, recording: bool, voice: bool, hotkey: &str) {
+/// `hotkey` starts and stops a session and is shown in the menu. `send` says
+/// whether stopping hands the session off.
+pub fn show_state(mtm: MainThreadMarker, recording: bool, voice: bool, hotkey: &str, send: bool) {
     MENU.with_borrow(|menu| {
         let Some(menu) = menu else { return };
         if let Some(button) = menu.status.button(mtm) {
             button.setTitle(if recording { ns_string!("● REC") } else { ns_string!("◎") });
         }
-        let title = if recording { "Stop and send" } else { "Start session" };
+        let title = match (recording, send) {
+            (false, _) => "Start session",
+            (true, true) => "Stop and send",
+            (true, false) => "Stop session",
+        };
         menu.toggle.setTitle(&NSString::from_str(&format!("{title}  ({hotkey})")));
         menu.in_session.iter().for_each(|i| i.setEnabled(recording));
         menu.between_sessions.iter().for_each(|i| i.setEnabled(!recording));
