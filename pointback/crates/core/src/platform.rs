@@ -90,6 +90,11 @@ pub trait Platform {
         1.0
     }
 
+    /// The apps that must not show in a screenshot, as `capture.exclude_apps`
+    /// names them. Called before a session's first picture. A backend that
+    /// reads the config for this itself need not do anything.
+    fn exclude_from_capture(&mut self, _apps: &[String]) {}
+
     /// Capture the display that contains `around`, without Pointback's overlay.
     fn capture(&mut self, around: Point) -> Result<Screenshot, String>;
 

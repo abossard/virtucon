@@ -1,5 +1,5 @@
-//! The macOS backend. Event handling, speech segmentation, agent start and
-//! the small helpers make no OS calls and are built and tested everywhere.
+//! The macOS backend. Event handling, speech segmentation, agent start, the
+//! choice of how to take a screenshot and the small helpers make no OS calls and are built and tested everywhere.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -7,6 +7,7 @@
 mod agent;
 mod helpers;
 mod input;
+mod shot;
 mod text;
 mod utterance;
 

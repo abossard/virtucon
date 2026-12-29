@@ -46,6 +46,8 @@ pub struct FakePlatform {
     pub clipboard: Option<String>,
     pub listening: bool,
     pub notes_opened: u32,
+    /// What the engine last said must not show in a screenshot.
+    pub excluded_apps: Vec<String>,
     pub captures: u32,
     /// Element, text and selection queries.
     pub queries: u32,
@@ -69,6 +71,7 @@ impl Default for FakePlatform {
             clipboard: None,
             listening: false,
             notes_opened: 0,
+            excluded_apps: Vec::new(),
             captures: 0,
             queries: 0,
             capture_error: None,
@@ -164,6 +167,10 @@ impl Platform for FakePlatform {
 
     fn ui_scale(&mut self, _p: Point) -> f64 {
         self.scale
+    }
+
+    fn exclude_from_capture(&mut self, apps: &[String]) {
+        self.excluded_apps = apps.to_vec();
     }
 
     fn capture(&mut self, _around: Point) -> Result<Screenshot, String> {

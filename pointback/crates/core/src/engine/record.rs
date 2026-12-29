@@ -8,7 +8,7 @@ use super::Cx;
 use crate::geom::{Point, Rect};
 use crate::model::{
     Element, EventKind, Mark, Millis, Remark, RemarkSource, Screenshot, Session, ShotRecord, TimelineEvent,
-    WindowInfo,
+    WindowInfo, PRIVATE_APP,
 };
 use crate::platform::{Command, Highlight, Input};
 use crate::{gesture, sentiment};
@@ -55,6 +55,8 @@ pub(super) struct Recording {
     window_shot_due: Option<Millis>,
     /// When each window was last pictured for a change.
     window_shots: HashMap<u64, Millis>,
+    /// When a title alone last made the pointer history look again.
+    title_looked: Option<Millis>,
     pointing: Pointing,
     /// Stored images by content and the window they were taken for.
     shots: HashMap<(u64, Option<u64>), u32>,
@@ -126,6 +128,7 @@ impl Recording {
             excluded: false,
             window_shot_due: None,
             window_shots: HashMap::new(),
+            title_looked: None,
             pointing: Pointing::default(),
             shots: HashMap::new(),
             last_image: None,
@@ -357,7 +360,7 @@ impl Recording {
                 },
                 // Only that there was a gap, nothing about the app.
                 None => EventKind::Window {
-                    app: "(private app)".into(),
+                    app: PRIVATE_APP.into(),
                     title: String::new(),
                     document: None,
                     url: None,
@@ -367,10 +370,13 @@ impl Recording {
         let title_only = matches!((&self.window, &window), (Some(a), Some(b))
             if (a.id, &a.app, &a.document, &a.url) == (b.id, &b.app, &b.document, &b.url));
         self.windows.push((t, window.clone()));
-        if title_only {
-            self.pointing.changed();
-        } else {
+        if !title_only {
+            self.title_looked = None;
             self.pointing.acted(t);
+        } else if self.title_looked.is_none_or(|at| t >= at + TITLE_SHOT_MS) {
+            // A spinner in a title must not have the screen read all the time.
+            self.title_looked = Some(t);
+            self.pointing.changed();
         }
         let entered = excluded && !self.excluded;
         let left = !excluded && self.excluded;
@@ -729,11 +735,12 @@ impl Recording {
         if let Some(first) = self.samples.first() {
             events.push((first.0, EventKind::Pointer { samples: std::mem::take(&mut self.samples) }));
         }
-        if let Some((at, _, pos, dx, dy)) = self.scroll.take() {
-            events.push((at, EventKind::Scroll { pos, dx, dy }));
+        let later = |at: Millis, latest: Millis| (latest > at).then_some(latest);
+        if let Some((at, latest, pos, dx, dy)) = self.scroll.take() {
+            events.push((at, EventKind::Scroll { pos, dx, dy, until: later(at, latest) }));
         }
-        if let Some((at, _, keys)) = self.typing.take() {
-            events.push((at, EventKind::Typing { keys }));
+        if let Some((at, latest, keys)) = self.typing.take() {
+            events.push((at, EventKind::Typing { keys, until: later(at, latest) }));
         }
         events.sort_by_key(|e| e.0);
         for (at, kind) in events {

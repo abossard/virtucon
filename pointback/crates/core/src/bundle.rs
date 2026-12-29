@@ -521,7 +521,7 @@ fn actions(s: &Session) -> Vec<(Millis, u8, Entry<'_>)> {
                 Did::Drag { from: *from, to: *to, button: *button }
             }
             EventKind::Shortcut { combo } => Did::Shortcut(combo),
-            EventKind::Typing { keys } => Did::Typing(*keys),
+            EventKind::Typing { keys, .. } => Did::Typing(*keys),
             EventKind::Scroll { dx, dy, .. } => Did::Scroll([(-dy).max(0.0), dy.max(0.0), (-dx).max(0.0), dx.max(0.0)]),
             EventKind::Screenshot { id } if !pressed.contains(&e.at) => match shot(*id).filter(|x| !told(x)) {
                 Some(x) => {
@@ -532,7 +532,11 @@ fn actions(s: &Session) -> Vec<(Millis, u8, Entry<'_>)> {
             },
             _ => continue,
         };
-        let action = Action { at: e.at, until: e.at, did, times: 1, before: picture, after: Vec::new() };
+        let until = match e.kind {
+            EventKind::Typing { until, .. } | EventKind::Scroll { until, .. } => until.unwrap_or(e.at),
+            _ => e.at,
+        };
+        let action = Action { at: e.at, until, did, times: 1, before: picture, after: Vec::new() };
         out.push((e.at, 1, Entry::Action(action)));
     }
     out
@@ -564,7 +568,7 @@ fn add<'a>(block: &mut Vec<Action<'a>>, next: Action<'a>) {
             _ => false,
         };
         if same {
-            last.until = next.at;
+            last.until = next.until;
             last.times += 1;
             last.after.extend(next.after);
             return;
@@ -1306,7 +1310,7 @@ mod tests {
             element: Some(Box::new(element("button", name))),
         };
         let drag = EventKind::Drag { from: Point::new(110.0, 60.0), to: Point::new(300.0, 150.0), button: 0 };
-        let scroll = || EventKind::Scroll { pos: Point::new(1.0, 1.0), dx: 0.0, dy: 3.0 };
+        let scroll = || EventKind::Scroll { pos: Point::new(1.0, 1.0), dx: 0.0, dy: 3.0, until: None };
         let picture = |id| EventKind::Screenshot { id };
         let ev = |at, kind| TimelineEvent { at, kind };
         let timeline = vec![
@@ -1319,10 +1323,10 @@ mod tests {
             ev(2_400, picture(3)),
             ev(3_000, EventKind::Shortcut { combo: "ctrl+s".into() }),
             ev(3_100, EventKind::Shortcut { combo: "ctrl+s".into() }),
-            ev(4_000, EventKind::Typing { keys: 5 }),
+            ev(4_000, EventKind::Typing { keys: 5, until: None }),
             // A title that only gains an "unsaved" dot is the same window.
             ev(4_100, window("draw.io", "\u{25cf} flow - draw.io")),
-            ev(4_200, EventKind::Typing { keys: 9 }),
+            ev(4_200, EventKind::Typing { keys: 9, until: None }),
             ev(5_000, scroll()),
             ev(7_000, scroll()),
             ev(20_000, window("chrome", "Shop")),

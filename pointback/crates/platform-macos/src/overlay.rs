@@ -17,6 +17,8 @@ use objc2_quartz_core::{CALayer, CATransaction};
 use pointback_core::geom::Rect;
 use pointback_core::model::Image;
 use std::cell::RefCell;
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 /// The picture for one display. `image.rgba` is premultiplied.
 pub struct Frame {
@@ -138,6 +140,22 @@ fn show(mtm: MainThreadMarker, frames: &[Frame]) {
 
 pub fn hide() {
     COVERS.with_borrow(|covers| covers.iter().for_each(|c| c.window.orderOut(None)));
+}
+
+/// Run `take` with the overlay off the screen, for a way of taking pictures
+/// that cannot leave it out. The caller presents it again.
+pub fn without<T>(take: impl FnOnce() -> T) -> T {
+    let (gone, wait) = channel();
+    ui::on_main(move |_| {
+        hide();
+        CATransaction::flush();
+        let _ = gone.send(());
+    });
+    // A busy main thread must not stop the picture.
+    let _ = wait.recv_timeout(Duration::from_millis(500));
+    // The window server takes a moment.
+    std::thread::sleep(Duration::from_millis(100));
+    take()
 }
 
 pub fn window_numbers() -> Vec<isize> {

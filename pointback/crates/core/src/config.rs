@@ -30,6 +30,12 @@ pub struct Capture {
     pub exclude_apps: Vec<String>,
 }
 
+/// Whether `app` is one of the apps that `capture.exclude_apps` names.
+pub fn excludes(exclude_apps: &[String], app: &str) -> bool {
+    let app = app.to_lowercase();
+    exclude_apps.iter().any(|x| !x.is_empty() && app.contains(&x.to_lowercase()))
+}
+
 impl Default for Capture {
     fn default() -> Self {
         Self {

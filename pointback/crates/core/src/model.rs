@@ -279,17 +279,33 @@ pub enum EventKind {
     Drag { from: Point, to: Point, button: u8 },
     /// Sampled pointer path: (time, x, y).
     Pointer { samples: Vec<(Millis, f64, f64)> },
-    Scroll { pos: Point, dx: f64, dy: f64 },
+    Scroll {
+        pos: Point,
+        dx: f64,
+        dy: f64,
+        /// When the last scrolling of this run was, if later than the event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Millis>,
+    },
     /// A key combination with a modifier, such as "ctrl+s".
     Shortcut { combo: String },
     /// Keys were typed. Their content is never recorded.
-    Typing { keys: u32 },
+    Typing {
+        keys: u32,
+        /// When the last key of this run was, if later than the event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Millis>,
+    },
     Mark { id: u32 },
     Remark { id: u32 },
     Withdraw { mark: u32 },
     Reaction { mark: u32, value: Reaction },
     Screenshot { id: u32 },
 }
+
+/// The `app` of the window event that stands for a private app: only that there
+/// was a gap, nothing about the app.
+pub const PRIVATE_APP: &str = "(private app)";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimelineEvent {
@@ -327,7 +343,8 @@ pub struct Trajectory {
     pub revisits: Vec<Revisit>,
     pub withdrawn: Vec<u32>,
     pub cues: Vec<TimedCue>,
-    /// Gaps without any activity.
+    /// Gaps without any activity. Time in a private app is not one: what
+    /// happened there is not known.
     pub pauses: Vec<Pause>,
     /// Window titles in the order visited, without immediate repeats.
     pub window_sequence: Vec<String>,

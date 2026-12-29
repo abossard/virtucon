@@ -2,6 +2,7 @@
 //! top left of the main display), which is what `pointback_core` calls screen
 //! coordinates. These calls work on any thread.
 
+use crate::shot::shows_private;
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect};
 use objc2_core_graphics::{
     kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowName, kCGWindowNumber, kCGWindowOwnerName,
@@ -75,6 +76,23 @@ pub fn window_at(p: Point, own_pid: i32) -> Option<Win> {
     windows()
         .into_iter()
         .find(|w| matches!(w.layer, 0 | 3 | 8 | 101) && w.pid != own_pid && w.alpha > 0.0 && w.bounds.contains(p))
+}
+
+/// An excluded app with something on screen, by name.
+pub fn private_app(exclude: &[String]) -> Option<String> {
+    let all = windows();
+    // Without the list nobody can say that none is shown.
+    if all.is_empty() && !exclude.is_empty() {
+        return Some("an app that cannot be identified".into());
+    }
+    all.into_iter().find(|w| shows_private(exclude, &w.owner, w.layer, w.alpha, w.bounds.h)).map(|w| w.owner)
+}
+
+/// The number `screencapture -D` knows a display by: from 1, the main one first.
+pub fn number(display_id: u32) -> usize {
+    let main = CGMainDisplayID();
+    let others = displays().into_iter().map(|d| d.id).filter(|&id| id != main);
+    1 + std::iter::once(main).chain(others).position(|id| id == display_id).unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

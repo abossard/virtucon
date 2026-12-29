@@ -1,15 +1,14 @@
 //! What the engine has to know about a window before anything is handed off:
 //! whether it is private, which agent it belongs to and where its originals are.
 
-use crate::config::{expand_home, Config};
+use crate::config::{excludes, expand_home, Config};
 use crate::handoff::matches;
 use crate::model::{Mark, WindowInfo};
 use std::path::PathBuf;
 
 /// One of the apps nothing may be read from.
 pub(super) fn excluded(config: &Config, window: &WindowInfo) -> bool {
-    let app = window.app.to_lowercase();
-    config.capture.exclude_apps.iter().any(|x| !x.is_empty() && app.contains(&x.to_lowercase()))
+    excludes(&config.capture.exclude_apps, &window.app)
 }
 
 /// The agent the first matching route names for this window and these files.

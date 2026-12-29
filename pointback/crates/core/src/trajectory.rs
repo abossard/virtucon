@@ -3,6 +3,7 @@
 
 use crate::model::{
     Element, EventKind, Mark, Millis, Pause, Revisit, Session, TextContext, TimedCue, Trajectory, WindowInfo,
+    PRIVATE_APP,
 };
 
 const PAUSE_MS: Millis = 5_000;
@@ -195,7 +196,8 @@ fn label(e: &Element) -> String {
 }
 
 /// Stretches of `PAUSE_MS` or more in which the person did nothing. Screenshots
-/// and window changes can happen by themselves and do not end a pause.
+/// and window changes can happen by themselves and do not end a pause. Time in a
+/// private app is left out: nothing is known about it.
 fn pauses(session: &Session) -> Vec<Pause> {
     if session.timeline.is_empty() {
         return Vec::new(); // unknown, not "no activity"
@@ -205,12 +207,18 @@ fn pauses(session: &Session) -> Vec<Pause> {
         match &event.kind {
             EventKind::Screenshot { .. } | EventKind::Window { .. } => {}
             EventKind::Pointer { samples } => busy.extend(samples.iter().map(|s| (s.0, s.0))),
+            EventKind::Typing { until, .. } | EventKind::Scroll { until, .. } => {
+                busy.push((event.at, until.unwrap_or(event.at).max(event.at)));
+            }
             _ => busy.push((event.at, event.at)),
         }
     }
     // Drawing and speaking take time; their events mark only one instant.
     busy.extend(session.marks.iter().map(|m| (m.at, m.ended.max(m.at))));
     busy.extend(session.remarks.iter().map(|r| (r.at, r.ended.max(r.at))));
+    // A screenshot the person asked for is something they did.
+    busy.extend(session.screenshots.iter().filter(|s| s.reason == "manual").map(|s| (s.at, s.at)));
+    busy.extend(private_times(session));
     busy.sort_unstable();
 
     let mut pauses = Vec::new();
@@ -224,6 +232,23 @@ fn pauses(session: &Session) -> Vec<Pause> {
         until = Some(until.map_or(to, |u| u.max(to)));
     }
     pauses
+}
+
+/// From when to when a private app was in front.
+fn private_times(session: &Session) -> Vec<(Millis, Millis)> {
+    let mut windows: Vec<(Millis, bool)> = session
+        .timeline
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Window { app, .. } => Some((e.at, app == PRIVATE_APP)),
+            _ => None,
+        })
+        .collect();
+    windows.sort_by_key(|w| w.0);
+    // The last one lasts until the session ends.
+    let end = session.timeline.iter().map(|e| e.at).max().unwrap_or_default().max(session.duration);
+    let until = windows.iter().skip(1).map(|w| w.0).chain([end]);
+    windows.iter().zip(until).filter(|(w, _)| w.1).map(|(w, until)| (w.0, until)).collect()
 }
 
 fn window_sequence(session: &Session) -> Vec<String> {
@@ -244,7 +269,7 @@ fn window_sequence(session: &Session) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::geom::Rect;
-    use crate::model::{Cue, CueKind, Heading, Remark, TimelineEvent};
+    use crate::model::{Cue, CueKind, Heading, Remark, ShotRecord, TimelineEvent};
 
     fn window(app: &str, title: &str) -> WindowInfo {
         WindowInfo { app: app.into(), title: title.into(), ..Default::default() }
@@ -269,7 +294,7 @@ mod tests {
     }
 
     fn typing(at: Millis) -> TimelineEvent {
-        event(at, EventKind::Typing { keys: 1 })
+        event(at, EventKind::Typing { keys: 1, until: None })
     }
 
     fn win(at: Millis, title: &str) -> TimelineEvent {
@@ -464,6 +489,54 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(derive(&session).pauses, []);
+    }
+
+    #[test]
+    fn a_run_of_typing_or_scrolling_lasts_until_its_end() {
+        let scroll = EventKind::Scroll { pos: Default::default(), dx: 0.0, dy: 1.0, until: Some(50_000) };
+        let session = Session {
+            timeline: vec![
+                event(1000, EventKind::Typing { keys: 90, until: Some(21_000) }),
+                event(30_000, scroll),
+                typing(56_000),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            derive(&session).pauses,
+            [Pause { at: 21_000, duration: 9000 }, Pause { at: 50_000, duration: 6000 }]
+        );
+    }
+
+    #[test]
+    fn time_in_a_private_app_is_no_pause() {
+        let private = |at| {
+            let app = PRIVATE_APP.into();
+            event(at, EventKind::Window { app, title: String::new(), document: None, url: None })
+        };
+        let mut session = Session {
+            timeline: vec![typing(0), private(8000), win(40_000, "Back"), typing(46_000), private(47_000)],
+            duration: 90_000,
+            ..Default::default()
+        };
+        // Before and after it, the person did nothing that long; during it, who knows.
+        assert_eq!(
+            derive(&session).pauses,
+            [Pause { at: 0, duration: 8000 }, Pause { at: 40_000, duration: 6000 }]
+        );
+        // Still there at the end.
+        session.timeline.push(event(90_000, EventKind::SessionStop));
+        assert_eq!(derive(&session).pauses.len(), 2);
+    }
+
+    #[test]
+    fn a_screenshot_asked_for_ends_a_pause() {
+        let shot = |reason: &str| ShotRecord { at: 8000, reason: reason.into(), ..Default::default() };
+        let timeline = vec![typing(0), typing(12_000)];
+        let mut session = Session { timeline, screenshots: vec![shot("window")], ..Default::default() };
+        assert_eq!(derive(&session).pauses, [Pause { at: 0, duration: 12_000 }]);
+        session.screenshots = vec![shot("manual")];
+        assert_eq!(derive(&session).pauses, [Pause { at: 0, duration: 8000 }]);
     }
 
     #[test]

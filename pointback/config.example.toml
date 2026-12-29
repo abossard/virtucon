@@ -34,6 +34,7 @@ send_on_stop = true
 
 # Agents. kind: claude | codex | copilot | vscode | command | clipboard
 # delivery: terminal (you can answer) | background (reply saved to file) | clipboard
+# With kind = vscode, terminal and background both open VS Code chat; no reply is saved.
 # approach: clarify-first | start-obvious
 #
 # [[agents]]
@@ -42,16 +43,22 @@ send_on_stop = true
 # project = "~/work/webapp"
 # delivery = "terminal"
 # approach = "clarify-first"
-# continue_session = false        # true: later rounds continue the same conversation
+# continue_session = false        # true: claude, codex, copilot continue the folder's latest conversation
+# extra_args = []                 # more arguments for the agent's command line
 #
 # [[agents]]
 # name = "thesis"
 # kind = "codex"
 # project = "~/work/thesis"
 #
+# [[agents]]
+# name = "script"
+# kind = "command"
+# command = ["my-tool", "{handoff}"]   # "{prompt}" and "{handoff}" are replaced
+#
 # [[routes]]                      # first match wins
 # app = "chrome"
-# title = "localhost:3000"
+# url = "localhost:3000"          # the address; title = "..." matches the window title
 # agent = "webapp"
 #
 # [[routes]]

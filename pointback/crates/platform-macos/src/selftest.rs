@@ -123,7 +123,12 @@ pub fn run(dir: &Path) -> Result<(), String> {
             Ok(shot) => {
                 let file = dir.join("selftest-capture.png");
                 match render::save_png(&shot.image, &file) {
-                    Ok(()) => Pass(format!("{}x{} to {}", shot.image.width, shot.image.height, file.display())),
+                    Ok(()) => {
+                        let how = platform.capture_note().map_or_else(String::new, |why| {
+                            format!(" with /usr/sbin/screencapture, because {why}")
+                        });
+                        Pass(format!("{}x{} to {}{how}", shot.image.width, shot.image.height, file.display()))
+                    }
                     Err(e) => Fail(format!("{}: {e}", file.display())),
                 }
             }

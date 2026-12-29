@@ -6,6 +6,7 @@ use crate::helpers::{newest_session, premultiply};
 use crate::input::will_record;
 use crate::overlay::{self, Frame};
 use crate::screen::Win;
+use crate::shot::{self, Backup};
 use crate::speech::{self, Speech};
 use crate::utterance::Utterance;
 use crate::{agent, capture, perms, screen, tap, ui};
@@ -18,6 +19,7 @@ use pointback_core::model::{Element, RemarkSource, Screenshot, TextContext, Wind
 use pointback_core::platform::{Command, Input, Platform, Scene};
 use pointback_core::render::{self, Font};
 use std::path::{Path, PathBuf};
+use std::process::Command as Process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, SendError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,6 +58,9 @@ pub fn now_ms() -> u64 {
 
 pub struct MacPlatform {
     own_pid: i32,
+    /// Apps that must not show in a screenshot.
+    exclude: Vec<String>,
+    backup: Backup,
     ax: Ax,
     speech: Speech,
     tx: Sender<Msg>,
@@ -81,6 +86,9 @@ impl MacPlatform {
         );
         Self {
             own_pid,
+            // Until the engine says what the config names.
+            exclude: Config::default().capture.exclude_apps,
+            backup: Backup::default(),
             ax: Ax::new(own_pid),
             speech,
             tx,
@@ -136,6 +144,11 @@ impl MacPlatform {
         }
     }
 
+    /// Why ScreenCaptureKit did not take the latest picture.
+    pub fn capture_note(&self) -> Option<&str> {
+        self.backup.why()
+    }
+
     /// How long the worker may sleep, at most `limit`.
     fn wait(&self, limit: Duration) -> Duration {
         if self.dirty {
@@ -162,10 +175,36 @@ impl Platform for MacPlatform {
         Some(self.info(win, front))
     }
 
+    fn exclude_from_capture(&mut self, apps: &[String]) {
+        self.exclude = apps.to_vec();
+    }
+
     fn capture(&mut self, around: Point) -> Result<Screenshot, String> {
         let display = screen::display_at(around).ok_or("no display")?;
-        let image = capture::display(display.id, self.own_pid)?;
-        Ok(Screenshot { image, bounds: display.bounds })
+        // Without it neither way shows the windows.
+        if !capture::allowed() {
+            return Err("Screen Recording permission is missing".into());
+        }
+        let (own_pid, exclude) = (self.own_pid, self.exclude.as_slice());
+        let before = self.backup.why().map(str::to_string);
+        let mut hidden = false;
+        let image = self.backup.take(
+            Instant::now(),
+            || capture::display(display.id, own_pid, exclude),
+            || screen::private_app(exclude),
+            || {
+                hidden = true;
+                let command = Process::new("/usr/sbin/screencapture");
+                let number = screen::number(display.id);
+                overlay::without(|| shot::screencapture(command, number, display.bounds, shot::LIMIT))
+            },
+        );
+        // Show the overlay again.
+        self.dirty |= hidden;
+        if let Some(why) = self.backup.why().filter(|&why| before.as_deref() != Some(why)) {
+            eprintln!("pointback: {why}; turning to /usr/sbin/screencapture");
+        }
+        Ok(Screenshot { image: image?, bounds: display.bounds })
     }
 
     fn element_at(&mut self, p: Point) -> Option<Element> {

@@ -122,8 +122,8 @@ So for open questions the agent is asked for two or three different directions.
 
 ## Rule 8: after building, account for every item
 
-Because agreeing to a summary can reduce later checking (rule 6), the agent reports what
-changed for each point, including points it did not address.
+Because answering questions first can make people check the result less (rule 6), the agent
+reports what changed for each point, including points it did not address.
 
 ## Worth testing with real users
 

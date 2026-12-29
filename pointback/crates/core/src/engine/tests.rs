@@ -362,8 +362,43 @@ fn scrolling_and_typing_are_summed_up() {
     let session = stop(&mut s);
     let kinds: Vec<&EventKind> = session.timeline.iter().map(|e| &e.kind).collect();
     assert!(kinds.iter().any(|k| matches!(k, EventKind::Scroll { dy, .. } if *dy == -50.0)));
-    assert!(kinds.iter().any(|k| matches!(k, EventKind::Typing { keys: 7 })));
+    assert!(kinds.iter().any(|k| matches!(k, EventKind::Typing { keys: 7, .. })));
     assert!(kinds.iter().any(|k| matches!(k, EventKind::Shortcut { combo } if combo == "ctrl+s")));
+}
+
+#[test]
+fn steady_typing_is_not_a_pause() {
+    let t = Temp::new();
+    let mut s = start(&t.0);
+    for _ in 0..40 {
+        s.send(Input::Typed);
+        s.wait(500);
+    }
+    for _ in 0..40 {
+        s.send(Input::Scroll { pos: p(300.0, 300.0), dx: 0.0, dy: 1.0 });
+        s.wait(300);
+    }
+    let session = stop(&mut s);
+    assert!(session.trajectory.pauses.is_empty(), "{:?}", session.trajectory.pauses);
+}
+
+#[test]
+fn a_spinning_title_does_not_have_the_screen_read_all_the_time() {
+    let t = Temp::new();
+    let mut s = start_with(&t.0, |c| {
+        c.voice.enabled = true;
+        c.capture.screenshot_on_window_change = false;
+    });
+    s.wait(2000);
+    let captures = s.platform.captures;
+    for i in 0..600 {
+        let window = s.platform.window.as_mut().unwrap();
+        window.info.title = format!("{} building", ['|', '/', '-'][i % 3]);
+        s.wait(100);
+    }
+    // A minute of it: a look now and then, not one a second.
+    let read = s.platform.captures - captures;
+    assert!(read <= 2, "{read}");
 }
 
 #[test]
@@ -1131,6 +1166,33 @@ fn the_config_file_is_read_again_and_a_broken_one_stops_the_start() {
     s.command(Command::ToggleSession);
     assert!(s.engine.is_recording() && said(&s, "config file is gone"));
     assert_eq!(s.engine.config().capture.exclude_apps, ["Code"]);
+}
+
+#[test]
+fn a_running_session_keeps_the_settings_it_started_with() {
+    let t = Temp::new();
+    let file = t.0.join("config.toml");
+    let out = t.0.join("sessions").display().to_string();
+    let excluding = |app: &str| format!("[output]\ndir = '{out}'\n[capture]\nexclude_apps = ['{app}']\n");
+    let mut s = Script::new(config(&t.0), NOW);
+    s.engine = Engine::with_config_file(config(&t.0), file.clone());
+    s.platform.window = Some(plan(&t.0));
+    std::fs::write(&file, excluding("vault")).unwrap();
+    s.command(Command::ToggleSession);
+    assert_eq!(s.platform.excluded_apps, ["vault"], "the backend knows what was just read");
+
+    std::fs::write(&file, excluding("Code")).unwrap();
+    s.command(Command::SendLast);
+    assert_eq!(s.engine.config().capture.exclude_apps, ["vault"]);
+    s.wait(500);
+    assert!(!s.platform.scene().hud.iter().any(|l| l.contains("nothing is captured")));
+
+    // Between sessions the edit is taken up, also by sending.
+    s.command(Command::StopWithoutSending);
+    s.command(Command::SendLast);
+    assert_eq!(s.engine.config().capture.exclude_apps, ["Code"]);
+    s.command(Command::ToggleSession);
+    assert_eq!(s.platform.excluded_apps, ["Code"]);
 }
 
 #[test]

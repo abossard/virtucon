@@ -796,6 +796,23 @@ pub fn crop(shot: &Screenshot, area: Rect, margin: f64) -> Image {
     Image { width: (x1 - x0) as u32, height: (y1 - y0) as u32, rgba }
 }
 
+/// Read a PNG with colour, with or without alpha, as 8 bit RGBA.
+pub fn load_png(path: &Path) -> std::io::Result<Image> {
+    let invalid = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info()?;
+    let mut pixels = vec![0; reader.output_buffer_size().ok_or_else(|| invalid("image too large"))?];
+    let info = reader.next_frame(&mut pixels)?;
+    pixels.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => pixels,
+        png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect(),
+        _ => return Err(invalid("not a colour image")),
+    };
+    Ok(Image { width: info.width, height: info.height, rgba })
+}
+
 pub fn save_png(image: &Image, path: &Path) -> std::io::Result<()> {
     if image.width == 0
         || image.height == 0

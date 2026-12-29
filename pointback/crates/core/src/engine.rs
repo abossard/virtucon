@@ -172,6 +172,8 @@ impl Engine {
         };
         let mut rec = Box::new(Recording::new(id, dir, now, platform.name()));
         let voice = self.voice_enabled();
+        // Before the first picture, and with the settings just read.
+        platform.exclude_from_capture(&self.config.capture.exclude_apps);
         let mut cx = Cx { config: &self.config, platform, feedback: &mut self.feedback, now };
         rec.begin(&mut cx, self.pointer, voice);
         self.live = Some(rec);
@@ -213,8 +215,11 @@ impl Engine {
             closing.send = true;
             return self.feedback.say(now, "Sending once your last words are in".into());
         }
-        if let Err(e) = self.reload(now) {
-            return self.feedback.say(now, format!("Not sent. {e}"));
+        // A running session keeps the settings it started with.
+        if self.live.is_none() {
+            if let Err(e) = self.reload(now) {
+                return self.feedback.say(now, format!("Not sent. {e}"));
+            }
         }
         let recording = self.live.as_ref().map(|r| r.dir.as_path());
         let Some(dir) = self.last.clone().or_else(|| newest_session(&self.config.sessions_dir(), recording))
