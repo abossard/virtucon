@@ -1,0 +1,59 @@
+# Pointback configuration.
+# Windows: %APPDATA%\Pointback\config.toml
+# macOS:   ~/Library/Application Support/Pointback/config.toml
+
+[capture]
+screenshot_on_click = true
+screenshot_on_window_change = true
+circle_without_button = true      # circle something with the mouse to mark it
+mark_modifier = "ctrl+shift"      # hold and drag to draw a mark
+exclude_apps = ["1password", "bitwarden", "keepass", "lastpass", "keychain access"]
+
+[hotkeys]                         # "alt" is Option on a Mac
+toggle = "ctrl+alt+shift+f"
+stop_without_sending = "ctrl+alt+shift+x"
+undo = "ctrl+alt+shift+z"
+note = "ctrl+alt+shift+n"
+thumbs_up = "ctrl+alt+shift+up"
+thumbs_down = "ctrl+alt+shift+down"
+snapshot = "ctrl+alt+shift+s"
+
+[voice]
+enabled = false                   # true: your speech becomes timed remarks
+language = "en-US"
+
+[output]
+dir = ""                          # empty: ~/Pointback
+
+[sources]
+roots = []                        # folders with the originals, e.g. ["~/work/thesis"]
+
+[routing]
+default_agent = ""                # agent for everything no route matches; empty: clipboard
+send_on_stop = true
+
+# Agents. kind: claude | codex | copilot | vscode | command | clipboard
+# delivery: terminal (you can answer) | background (reply saved to file) | clipboard
+# approach: clarify-first | start-obvious
+#
+# [[agents]]
+# name = "webapp"
+# kind = "claude"
+# project = "~/work/webapp"
+# delivery = "terminal"
+# approach = "clarify-first"
+# continue_session = false        # true: later rounds continue the same conversation
+#
+# [[agents]]
+# name = "thesis"
+# kind = "codex"
+# project = "~/work/thesis"
+#
+# [[routes]]                      # first match wins
+# app = "chrome"
+# title = "localhost:3000"
+# agent = "webapp"
+#
+# [[routes]]
+# path = "~/work/thesis"
+# agent = "thesis"
